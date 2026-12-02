@@ -31,8 +31,10 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         std::mem::swap(&mut io.stdout, &mut capture.stdout);
         let (code, mut urls) = impeccable_account::receipt::capture(|| run_inner(args, io, pack));
         std::mem::swap(&mut io.stdout, &mut capture.stdout);
+        let mut next = impeccable_account::receipt::take_next();
         if args.iter().any(|a| matches!(a.as_str(), "--quiet" | "--github")) {
             urls.clear();
+            next = None;
         }
         let out = cap.stdout.borrow();
         let value = serde_json::from_slice::<serde_json::Value>(&out).or_else(|e| {
@@ -54,6 +56,12 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                     value["savedTo"] = url.as_str().into();
                     if urls.len() > 1 { value["savedPages"] = serde_json::json!(urls); }
                 }
+            }
+            // What to fix next, as the Foundations page orders it, with its line for the agent (REN-2687). Its own
+            // key: `foundations --json` already answers `next` with an id.
+            if let Some(next) = next {
+                if value.is_array() { value = serde_json::json!({"findings": value}); }
+                if value.is_object() { value["nextToFix"] = next; }
             }
             io.out(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
         } else { io.out(&String::from_utf8_lossy(&out)); }
@@ -282,6 +290,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         // comp-fidelity verbs (crates/comp-verbs over crates/comp)
         "first-viewport" => crate::first_viewport::run(rest, io),
         "shot" => crate::shot::run(rest, io),
+        "measure" => crate::measure::run(rest, io),
         "comp-spec" => impeccable_comp_verbs::run_comp_spec(rest, io),
         "comp-diff" => impeccable_comp_verbs::run_comp_diff(rest, io),
         "font-match" => {
@@ -690,6 +699,7 @@ const KNOWN_VERBS: &[&str] = &[
     "component-review",
     "first-viewport",
     "shot",
+    "measure",
     "comp-spec",
     "comp-diff",
     "font-match",

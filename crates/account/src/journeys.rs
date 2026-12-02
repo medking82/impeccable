@@ -1,4 +1,4 @@
-//! `impeccable journeys`: someone from an app's cast takes a saved workflow,
+//! `impeccable journeys`: one of an app's personas takes a saved workflow,
 //! or a goal given for the occasion, through the app at an address, and the
 //! command reports each step, the issues they hit and where to watch it again.
 //!
@@ -10,6 +10,7 @@
 //! no sentence of the service's and no token is ever printed. With `--json`
 //! stdout carries exactly one JSON object and the lines go to stderr.
 //! docs/CLI-CONTRACT.md ("Journeys") has the whole contract.
+use std::collections::HashMap;
 use crate::config::Account;
 use crate::http::{ApiError, Client};
 use crate::session::{Session, SessionError};
@@ -34,7 +35,7 @@ const STATES: [&str; 6] = [
 ];
 const ENDED: [&str; 3] = ["done", "failed", "cancelled"];
 const DEVICES: [&str; 3] = ["desktop", "mobile", "tablet"];
-/// In place of a persona's slug: the service picks one from the app's cast.
+/// In place of a persona's slug: the service picks one of the app's personas.
 const ANYONE: &str = "auto";
 
 const MAX_SLUG: usize = 64;
@@ -51,7 +52,7 @@ const MISSES: u32 = 5;
 
 const USAGE: &str = "Usage:
   impeccable journeys <workflow | \"a goal in plain words\"> (--url <address> | --pr <n>) [options]
-      someone from your app's cast takes the saved workflow, or the goal,
+      one of your app's personas takes the saved workflow, or the goal,
       through your app and reports each step, the issues they hit and a
       link to watch it again
   impeccable journeys workflows [--repo <owner/name>] [--app <key>] [--json]
@@ -64,7 +65,7 @@ const USAGE: &str = "Usage:
 Options:
   --url <address>      where the journey starts, such as http://localhost:5173/todos
   --pr <n>             start on pull request <n>'s preview instead
-  --as <persona>       who takes it, by their slug (default: someone from the cast)
+  --as <persona>       who takes it, by their slug (default: one of the app's personas)
   --new                they arrive as someone new (default: someone who has been before)
   --device <size>      phone, tablet or desktop (default: the persona's own
                        device); several, such as phone,tablet, run one after
@@ -141,8 +142,8 @@ fn refusal_line(code: &str, c: &Ctx) -> Option<String> {
             "{repo} has no app called {app}. Add --app <key>, the end of the app's address in Impeccable (…/apps/{}/<key>).",
             repo.split('/').nth(1).unwrap_or("")
         ),
-        "no-cast" => format!("{app} has no cast yet, so there's no one to take the journey. Add people to its cast in Impeccable first."),
-        "no-persona" => format!("{app}'s cast has no one called {}. Leave out --as, or pick someone from the cast.", or(&c.persona)),
+        "no-cast" => format!("{app} has no personas yet, so there's no one to take the journey. Add personas to it in Impeccable first."),
+        "no-persona" => format!("{app} has no persona called {}. Leave out --as, or pick one of its personas.", or(&c.persona)),
         "no-errand" => format!("{app} has no workflow called {}. Run `impeccable journeys workflows` to see the saved ones.", or(&c.workflow)),
         "slug-taken" => format!("{app} already has a workflow called {}. Save this one under another name.", or(&c.save)),
         "no-browser" => "No Chrome with the Impeccable extension is connected. Open Chrome with the extension, or add --cloud to run the journey in Impeccable's browser.".into(),
@@ -179,9 +180,15 @@ fn failure_line(code: &str, c: &Ctx) -> String {
     }
 }
 
-const SIGNED_OUT: &str =
-    "Journeys need your Impeccable account. Run `impeccable login`, then try again.";
-const EXPIRED: &str = "Your sign-in expired. Run `impeccable login`, then try again.";
+pub(crate) fn signed_out(env: &HashMap<String, String>) -> String {
+    format!("Journeys need your Impeccable account. {}", crate::next_step::run_login(env))
+}
+pub(crate) fn expired(env: &HashMap<String, String>) -> String {
+    format!("Your sign-in expired. {}", crate::next_step::run_login(env))
+}
+pub(crate) fn unreadable(env: &HashMap<String, String>, e: impl std::fmt::Display) -> String {
+    format!("Couldn't read your Impeccable sign-in: {e}. {}", crate::next_step::run_login(env))
+}
 
 impl Stop {
     /// The code `--json` prints.
@@ -231,18 +238,19 @@ impl Stop {
 /// A refused request's situation: its code's when the contract lists it,
 /// the sign-in lines for a grant the service won't take, `unreachable` for
 /// no answer or a server error, else `unknown`.
-fn stop_of(e: SessionError) -> Stop {
+fn stop_of(e: SessionError, env: &HashMap<String, String>) -> Stop {
     match e {
-        SessionError::NotSignedIn => Stop::SignIn(SIGNED_OUT.into()),
+        SessionError::NotSignedIn => Stop::SignIn(signed_out(env)),
         SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. }) => {
-            Stop::SignIn(EXPIRED.into())
+            Stop::SignIn(expired(env))
         }
         SessionError::Api(ApiError::Status { status, code }) => match code.as_deref() {
-            Some("not-signed-in") => Stop::SignIn(EXPIRED.into()),
+            Some("not-signed-in") => Stop::SignIn(expired(env)),
             // A sign-in from before journeys: the grant lacks their scope.
-            Some("insufficient_scope") => Stop::SignIn(
-                "Journeys need a fresh sign-in. Run `impeccable login`, then try again.".into(),
-            ),
+            Some("insufficient_scope") => Stop::SignIn(format!(
+                "Journeys need a fresh sign-in. {}",
+                crate::next_step::run_login(env)
+            )),
             Some(code) if refusal_line(code, &Ctx::default()).is_some() => {
                 Stop::Refusal(code.into())
             }
@@ -253,7 +261,7 @@ fn stop_of(e: SessionError) -> Stop {
         },
         SessionError::Api(ApiError::Network(_)) => Stop::Unreachable,
         SessionError::Local(e) => {
-            Stop::SignIn(format!("Couldn't read your Impeccable sign-in: {e}."))
+            Stop::SignIn(unreadable(env, e))
         }
     }
 }
@@ -555,13 +563,15 @@ impl Status {
 struct Door {
     session: Session,
     account: Account,
+    /// The run's environment, for the command a sign-in failure names.
+    env: HashMap<String, String>,
 }
 
 impl Door {
     fn open(io: &Io) -> Result<Door, Stop> {
         let account = Account::from_env(&io.env).map_err(|e| Stop::Usage(format!("{e}.")))?;
-        let session = Session::load(&account).map_err(stop_of)?;
-        Ok(Door { session, account })
+        let session = Session::load(&account).map_err(|e| stop_of(e, &io.env))?;
+        Ok(Door { session, account, env: io.env.clone() })
     }
 
     /// One whole request takes at most `deadline`, connect to last byte.
@@ -570,7 +580,7 @@ impl Door {
     }
 
     fn get(&mut self, path: &str) -> Result<Value, Stop> {
-        self.session.get(path).map_err(stop_of)
+        self.session.get(path).map_err(|e| stop_of(e, &self.env))
     }
 
     /// A read over by `by`, though a token refresh it started runs to its end.
@@ -578,7 +588,7 @@ impl Door {
     fn get_by(&mut self, path: &str, by: Instant) -> Result<Value, Stop> {
         self.session.get_by(path, by).map_err(|e| match e {
             SessionError::Local(_) if Instant::now() >= by => Stop::Unreachable,
-            e => stop_of(e),
+            e => stop_of(e, &self.env),
         })
     }
 
@@ -586,7 +596,7 @@ impl Door {
         let url = format!("{}{path}", self.account.issuer);
         self.session
             .call(|client, token| client.post_json(&url, token, body.clone()))
-            .map_err(stop_of)
+            .map_err(|e| stop_of(e, &self.env))
     }
 }
 
@@ -801,7 +811,7 @@ fn journey(
     ctx.page = Some(page.clone());
 
     let who = if persona == ANYONE {
-        "someone from the cast"
+        "one of the app's personas"
     } else {
         persona
     };

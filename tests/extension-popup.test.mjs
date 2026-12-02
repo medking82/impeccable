@@ -794,7 +794,8 @@ for (const [label, outcome, mood] of [['got through', { finished: true, issues: 
 // Signed out, the panel signs in and then shows the personas; with no account, the terminal.
 for (const [label, status, offers] of [
   ['signed out', { ok: true, available: true, signedIn: false }, ['settings', 'sign-in']],
-  ['a server that takes no sign-ins', { ok: true, available: false }, ['copy']],
+  // Before launch (the server's impeccable_sign_in_offered off, missing or unread): no sign-in prompt and no Pro line.
+  ['a server not offering sign-in', { ok: true, available: false }, ['copy']],
   // The server says who has Impeccable Pro: without it, Get Pro or another account, and no personas asked for.
   ['signed in to an account the server says has no Pro', { ok: true, available: true, signedIn: true, pro: false }, ['get-pro', 'another-account']],
 ]) {
@@ -1268,7 +1269,7 @@ test('signed out, the side panel shows the page it is on, Scan, and one line on 
   assert.equal(h.body.dataset.screen, 'signed-out');
   assert.equal(where(h), 'tidy.example');
   const foot = h.app.querySelector('div.foot');
-  assert.match(words(foot), /With Impeccable Pro,\s+personas walk your app and say where they got stuck, and your agents can use this browser\./);
+  assert.match(words(foot), /With Impeccable Pro,\s+personas try your app and say where they got stuck, and your agents can use this browser\./);
   assert.match(words(h.app.querySelector('[data-act="sign-in"]')), /Sign in with Pro/);
   await h.press('sign-in');
   assert.ok(h.sent.some((m) => m.account === 'sign-in'));

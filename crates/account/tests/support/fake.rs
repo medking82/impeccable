@@ -49,6 +49,8 @@ pub struct Knobs {
     pub gates: HashMap<String, Arc<Gate>>,
     /// Scopes the next token renewals no longer grant.
     pub refresh_drops: Vec<&'static str>,
+    /// The path metadata names as `revocation_endpoint` (default `/oauth/revoke`); both paths answer.
+    pub revocation_path: Option<String>,
 }
 
 /// Holds a response until [`Gate::open`].
@@ -76,6 +78,12 @@ pub struct Record {
     pub taste_calls: Vec<serde_json::Value>,
     pub taste_reads: Vec<(String, Option<String>)>,
     pub revoked: Vec<String>,
+    /// The `successor_token` each revoke named, if any, in `revoked`'s order.
+    pub successors: Vec<Option<String>>,
+    /// The path each revoke was sent to, in `revoked`'s order.
+    pub revoke_paths: Vec<String>,
+    /// The `reason` each revoke gave, if any, in `revoked`'s order.
+    pub reasons: Vec<Option<String>>,
     /// The `scope` of each authorize request.
     pub scopes: Vec<String>,
     /// Each health upload that passed the service's checks.
@@ -424,7 +432,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     "issuer": issuer,
                     "authorization_endpoint": format!("{issuer}/app/oauth/authorize"),
                     "token_endpoint": format!("{issuer}/oauth/token"),
-                    "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+                    "revocation_endpoint": revocation_endpoint(issuer, knobs),
                     "code_challenge_methods_supported": ["S256"],
                     "authorization_response_iss_parameter_supported": true,
                     "scopes_supported": ({
@@ -518,11 +526,14 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                 }
             }
             ("POST", "/oauth/token") => token(&form, issuer, knobs, record),
-            ("POST", "/oauth/revoke") => {
+            ("POST", p) if p == "/oauth/revoke" || knobs.lock().unwrap().revocation_path.as_deref() == Some(p) => {
                 let token = form.get("token").cloned().unwrap_or_default();
                 let mut r = record.lock().unwrap();
+                r.revoke_paths.push(p.to_string());
                 r.end_grant_of(&token);
                 r.revoked.push(token);
+                r.successors.push(form.get("successor_token").cloned());
+                r.reasons.push(form.get("reason").cloned());
                 (200, vec![], vec![])
             }
             ("GET", "/cli/v1/entitlement") => {
@@ -599,13 +610,14 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     ]
                     .into();
                     assert!(
-                        keys.is_superset(&required) && keys.len() <= required.len() + 1,
+                        keys.is_superset(&required) && keys.len() <= required.len() + 2,
                         "{keys:?}"
                     );
                     assert!(
-                        keys.iter().all(|k| required.contains(k) || *k == "label"),
+                        keys.iter().all(|k| required.contains(k) || ["label", "was"].contains(k)),
                         "{keys:?}"
                     );
+                    assert!(valid_was(&v), "{v}");
                     assert_eq!(v["version"], 1);
                     assert_eq!(v["scanId"].as_str().unwrap().len(), 36);
                     assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
@@ -652,9 +664,11 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "changedAt",
                         "text",
                         "sidecar",
-                        "label"
+                        "label",
+                        "was"
                     ]
                     .contains(&k.as_str())));
+                    assert!(valid_was(&v), "{v}");
                     assert_eq!(v["version"], 1);
                     assert_eq!(v["repoKey"].as_str().unwrap().len(), 64);
                     assert_eq!(v["uploadId"].as_str().unwrap().len(), 36);
@@ -701,7 +715,8 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                     // As the service parses it: these keys only, nothing of the variants.
                     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     let o = v.as_object().unwrap();
-                    assert!(o.keys().all(|k| ["prototypeId", "target", "repoKey", "variants", "createdAt"].contains(&k.as_str())), "{v}");
+                    assert!(o.keys().all(|k| ["prototypeId", "target", "repoKey", "variants", "createdAt", "was"].contains(&k.as_str())), "{v}");
+                    assert!(valid_was(&v) && (v.get("was").is_none() || v.get("repoKey").is_some()), "{v}");
                     assert_eq!(v["prototypeId"].as_str().unwrap().split('-').map(str::len).collect::<Vec<_>>(), [8, 4, 4, 4, 12]);
                     assert!((1..=24).contains(&v["variants"].as_u64().unwrap()));
                     assert!(v["createdAt"].as_str().unwrap().ends_with('Z'));
@@ -728,6 +743,7 @@ fn serve(mut stream: TcpStream, issuer: &str, knobs: &Mutex<Knobs>, record: &Mut
                         "counts",
                         "body",
                         "kind",
+                        "was",
                     ];
                     assert!(v
                         .as_object()
@@ -1066,7 +1082,18 @@ fn parse_critique_label(body: &serde_json::Value) -> Result<(), &'static str> {
     if let Some(n) = body.get("pr") {
         if !n.as_u64().is_some_and(|n| n >= 1) || !keyed { return Err("pr"); }
     }
+    if !valid_was(body) || (body.get("was").is_some() && !keyed) {
+        return Err("was");
+    }
     Ok(())
+}
+
+/// pristine#8070 (REN-2047): `was` is optional, and when present it is the
+/// 64-hex lowercase key the repository had before it gained an origin.
+fn valid_was(body: &serde_json::Value) -> bool {
+    body.get("was").is_none_or(|w| {
+        w.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))
+    })
 }
 
 /// The service's `parseScan` (pristine src/health/payload.ts, REN-1559 v1),
@@ -1098,9 +1125,13 @@ pub fn parse_scan(b: &serde_json::Value) -> Result<(), &'static str> {
         "fingerprints",
         "truncated",
         "label",
+        "was",
     ];
     if o.keys().any(|k| !KEYS.contains(&k.as_str())) {
         return Err("unknown field");
+    }
+    if !valid_was(b) {
+        return Err("was");
     }
     if b["version"] != 1 { return Err("version"); }
     if b["coverage"] != "full" { return Err("coverage"); }
@@ -1208,3 +1239,9 @@ const FOUNDATION_IDS: &[&str] = &[
     "no-giant-files",
     "current-dependencies",
 ];
+
+/// The revocation endpoint metadata names, with the lock released before the caller's next one.
+fn revocation_endpoint(issuer: &str, knobs: &Mutex<Knobs>) -> String {
+    let path = knobs.lock().unwrap().revocation_path.clone();
+    format!("{issuer}{}", path.as_deref().unwrap_or("/oauth/revoke"))
+}

@@ -12,6 +12,14 @@ const newWorkFlow = () => ['new-work.md', 'new-work-world.md', 'new-work-comp.md
   .join('\n');
 
 describe('skill reference authoring contracts', () => {
+  it('never puts page text inside a shell command when saving a report (#1715)', () => {
+    for (const file of ['audit.md', 'audit.native.md', 'critique.md']) {
+      const text = readFileSync(join(ROOT, 'skill/reference', file), 'utf-8');
+      assert.doesNotMatch(text, /IMPECCABLE_(CRITIQUE|REPORT)_META=/, file);
+      assert.match(text, /--meta /, file);
+    }
+  });
+
   it('keeps direction contracts in development-only surface briefs', () => {
     const newWork = readFileSync(join(ROOT, 'skill/reference/new-work.md'), 'utf-8').replace(/\r\n?/g, '\n');
     const recordDecision = newWork.match(/## 5\. Record the decision\n([\s\S]*?)\n## 6\./)?.[1] ?? '';
@@ -82,6 +90,17 @@ describe('skill reference authoring contracts', () => {
     assert.match(critique, /Native platforms run A alone \(see Assessment Orchestration\)/);
     assert.match(critique, /- Native: `Method: design review only \(detector not applicable, native platform\)`/);
     assert.match(critique, /write `not applicable \(native platform\)` instead/);
+  });
+
+  it('keeps critique a fresh review that reads the earlier snapshot last', () => {
+    const critique = readFileSync(join(ROOT, 'skill/reference/critique.md'), 'utf-8').replace(/\r\n?/g, '\n');
+    const assessmentA = critique.match(/### Assessment A: Design Review\n([\s\S]*?)\n### Assessment B/)?.[1] ?? '';
+    const sinceLastRun = critique.match(/### Deliver the Report\n[\s\S]*?\n### Since Last Run\n([\s\S]*?)\n### Persist the Snapshot/)?.[1] ?? '';
+
+    assert.match(assessmentA, /every defect as its own finding/);
+    assert.doesNotMatch(assessmentA, /snapshot|\.impeccable\/critique/);
+    assert.match(critique, /#### All Findings\n/);
+    assert.match(sinceLastRun, /`closed: true`/, 'the earlier snapshot is opened after the report is delivered and before this run is saved');
   });
 
   it('keeps reduced-motion guidance on the animation build path', () => {
