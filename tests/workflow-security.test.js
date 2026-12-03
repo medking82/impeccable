@@ -35,4 +35,31 @@ describe('workflow execution boundaries', () => {
       actions: 'read', checks: 'read', contents: 'read', issues: 'write', 'pull-requests': 'write',
     });
   });
+
+  // REN-2842: the release workflow can never publish without Paul's approval
+  // on the `release` environment, even if secrets are added later.
+  test('release.yml publishes only from the release-environment job, and only on an explicit real dispatch', () => {
+    const release = workflows['release.yml'];
+    expect(release.permissions).toEqual({ contents: 'read' });
+    expect(Object.keys(release.on)).toEqual(['workflow_dispatch']);
+    expect(release.on.workflow_dispatch.inputs.dry_run.default).toBe(true);
+    const publish = release.jobs.publish;
+    expect(publish.environment).toBe('release');
+    expect(publish.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(publish.if).toContain('inputs.dry_run == false');
+    // Only the approval-gated job may write or mint OIDC tokens, and only these.
+    expect(publish.permissions).toEqual({ contents: 'write', 'id-token': 'write' });
+    expect(JSON.stringify(publish.steps[0])).toContain('RELEASE_ENVIRONMENT_PROTECTED');
+    for (const [name, job] of Object.entries(release.jobs)) {
+      if (name !== 'publish') expect(job.permissions, name).toBeUndefined();
+      const text = JSON.stringify(job);
+      // No job outside `publish` may name a secret or ask for an OIDC token.
+      if (name !== 'publish') {
+        expect(text, name).not.toMatch(/secrets\./);
+        expect(job.environment, name).toBeUndefined();
+      }
+    }
+    expect(release.jobs['publish-plan'].if).toContain('inputs.dry_run == false');
+  });
 });
+
