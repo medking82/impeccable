@@ -29,7 +29,8 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
     if buffers_upload_json(args, io) {
         let (mut capture, cap) = Io::captured("", io.cwd.clone(), io.env.clone());
         std::mem::swap(&mut io.stdout, &mut capture.stdout);
-        let (code, mut urls) = impeccable_account::receipt::capture(|| run_inner(args, io, pack));
+        let mut health_next = None;
+        let (code, mut urls) = impeccable_account::receipt::capture(|| run_inner(args, io, pack, &mut health_next));
         std::mem::swap(&mut io.stdout, &mut capture.stdout);
         let mut next = impeccable_account::receipt::take_next();
         if args.iter().any(|a| matches!(a.as_str(), "--quiet" | "--github")) {
@@ -63,15 +64,19 @@ pub fn run(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 if value.is_array() { value = serde_json::json!({"findings": value}); }
                 if value.is_object() { value["nextToFix"] = next; }
             }
+            if let Some(next) = health_next {
+                if value.is_array() { value = serde_json::json!({"findings": value}); }
+                if value.is_object() { value["healthNext"] = serde_json::json!(next); }
+            }
             io.out(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
         } else { io.out(&String::from_utf8_lossy(&out)); }
         return code;
     }
-    run_inner(args, io, pack)
+    run_inner(args, io, pack, &mut None)
 }
 
 
-fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
+fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack, health_next: &mut Option<Vec<serde_json::Value>>) -> i32 {
     pack.install();
     let html = impeccable_html::StaticHtmlEngine {
         static_rule_pack: pack.static_rule_pack,
@@ -152,16 +157,46 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             0
         }
         "motion-capture" => impeccable_browser::motion::run(rest, io),
-        "detect" => detect(rest, io, &engines, pack.rule_pack),
+        "detect" => detect(rest, io, &engines, pack.rule_pack, health_next),
         "foundations" => crate::foundations::run(rest, io, &engines, pack.rule_pack),
         "ignores" | "ignore" => impeccable_detect::run_ignores(rest, io),
         // Account sign-in. These never dispatch to the Pro engine.
         "login" => {
+            // Login is the one setup command: with no skill in place for this machine's
+            // agents yet, it installs as `install -y` does, then signs in.
+            let help = rest.iter().any(|a| a == "--help" || a == "-h");
+            // While the service keeps sign-in closed (production before launch), a missing
+            // skill is installed and login stops there, naming no account.
+            // Only a valid login installs: help or a mistyped option goes straight to
+            // login, which answers it, and nothing is written.
+            let valid = rest.iter().all(|a| matches!(a.as_str(), "--no-browser" | "--force"));
+            if valid && !impeccable_skills::commands::installed(io) {
+                let install = vec!["install".to_string(), "-y".to_string()];
+                if !impeccable_account::sign_in_offered(io) {
+                    let code = impeccable_skills::run(&install, io);
+                    if code == 0 {
+                        register_browser_host(&[], io);
+                    }
+                    return code;
+                }
+                // On stderr, so a script still finds the sign-in link alone on stdout.
+                let code = on_stderr(io, |io| {
+                    let code = impeccable_skills::run(&install, io);
+                    if code == 0 {
+                        register_browser_host(&[], io);
+                    }
+                    code
+                });
+                if code != 0 {
+                    return code;
+                }
+            }
             let code = impeccable_account::run_login(rest, io);
             // Help exits 0 too; only a finished sign-in earns the follow-ups.
-            let help = rest.iter().any(|a| a == "--help" || a == "-h");
             if code == 0 && !help {
                 crate::setup_report::schedule(io);
+                // Impeccable's tools for every coding agent here, as install's sign-in adds them.
+                crate::install_sign_in::add_mcp(io);
                 scan_after_login(io, &engines, pack.rule_pack);
                 crate::loop_install::after_login(io);
                 sign_in_summary(io);
@@ -370,7 +405,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         // `npx impeccable src/` shorthand: a path-shaped, flag, URL, or existing
         // first arg is a detect target (cli.js looksLikeDetectTarget).
         v if impeccable_detect::looks_like_detect_target(v, &io.cwd.to_string_lossy()) => {
-            detect(args, io, &engines, pack.rule_pack)
+            detect(args, io, &engines, pack.rule_pack, health_next)
         }
         "init" => {
             io.err(impeccable_detect::INIT_MESSAGE);
@@ -386,13 +421,14 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
 }
 
 /// `detect`, then design health's upload of a full scan once the output is
-/// out (`impeccable_account::health`: it never changes the output or the
-/// exit code). Hook scans don't come through here.
+/// out. The sync result adds healthNext to JSON; the exit code is unchanged.
+/// Hook scans don't come through here.
 fn detect(
     args: &[String],
     io: &mut Io,
     engines: &impeccable_detect::Engines,
     rule_pack: Option<&'static dyn impeccable_core::rule_pack::RulePack>,
+    health_next: &mut Option<Vec<serde_json::Value>>,
 ) -> i32 {
     use std::io::Write;
     let wants_help = args.iter().any(|a| a == "--help");
@@ -441,7 +477,7 @@ fn detect(
         let quiet = args
             .iter()
             .any(|a| matches!(a.as_str(), "--quiet" | "--json" | "-json" | "--github"));
-        impeccable_account::health::after_scan(io, &scan, quiet);
+        *health_next = impeccable_account::health::after_scan(io, &scan, quiet).health_next;
     }
     code
 }
@@ -619,6 +655,24 @@ pub(crate) fn health_scan(
 /// Lets Chrome start the browser relay (REN-2053): the launcher and each present browser's host manifest. Install
 /// prints what changed; a failure is named and never fails it. `args` are the verb's own: asking for
 /// help changes nothing.
+/// Runs `f` with everything it prints sent to stderr.
+fn on_stderr<T>(io: &mut Io, f: impl FnOnce(&mut Io) -> T) -> T {
+    use std::{cell::RefCell, io::Write, rc::Rc};
+    struct Shared(Rc<RefCell<Box<dyn Write>>>);
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.borrow_mut().write(b) }
+        fn flush(&mut self) -> std::io::Result<()> { self.0.borrow_mut().flush() }
+    }
+    let err = Rc::new(RefCell::new(std::mem::replace(&mut io.stderr, Box::new(std::io::sink()))));
+    let out = std::mem::replace(&mut io.stdout, Box::new(Shared(err.clone())));
+    io.stderr = Box::new(Shared(err.clone()));
+    let result = f(io);
+    io.stdout = out;
+    io.stderr = Box::new(std::io::sink());
+    io.stderr = Rc::try_unwrap(err).ok().expect("no other writer holds stderr").into_inner();
+    result
+}
+
 fn register_browser_host(args: &[String], io: &mut Io) {
     // CI runs install in throwaway machines: no browser to register with, and no files left behind.
     if io.env.get("CI").is_some_and(|v| !v.is_empty()) || args.iter().any(|a| a == "-h" || a == "--help") {

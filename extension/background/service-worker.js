@@ -182,12 +182,19 @@ async function ensureContentScriptInjected(tabId, scanId) {
   }
 }
 
-function reportScanFailure(tabId, message, scanId) {
+/** The capture's caps (30,000 elements, 48 MB: browser-bundle/15-snapshot.js), as it words them. */
+const TOO_BIG = /^page has more than \d+ elements$|^snapshot is \d+ bytes \(limit \d+\)$/;
+const TOO_BIG_LINE = 'This page is too big to scan. Try a smaller page.';
+
+function reportScanFailure(tabId, raw, scanId) {
   const state = tabState.get(tabId);
   if (!scanId || state?.scanId !== scanId) return;
-  Object.assign(state, { findings: [], url: '', scanComplete: false, scanning: false, scanError: message });
+  // A page past the caps can't be scanned again as it is: said in words, with no Scan again (REN-2936).
+  const tooBig = TOO_BIG.test(raw);
+  const message = tooBig ? TOO_BIG_LINE : raw;
+  Object.assign(state, { findings: [], url: '', scanComplete: false, scanning: false, scanError: message, scanTooBig: tooBig });
   updateBadge(tabId);
-  chrome.runtime.sendMessage({ action: 'scan-failed', tabId, message }).catch(() => {});
+  chrome.runtime.sendMessage({ action: 'scan-failed', tabId, message, tooBig }).catch(() => {});
 }
 
 async function sendScanToTab(tabId) {
@@ -252,6 +259,39 @@ async function alignTab(tabId) {
     return { ok: false, why: err?.message || String(err) };
   }
 }
+
+// One view of a picture of the tab (`dataUrl`, taken by its caller) drawn by the core: a pixel view from the picture
+// alone, a layout view (guides, boxes, gaps) over a capture the tab parks in the offscreen core under a fresh id.
+const LAYOUT_VIEWS = ['guides', 'boxes', 'gaps'];
+async function viewTab(tabId, kind, dataUrl) {
+  let id = null;
+  let at;
+  if (LAYOUT_VIEWS.includes(kind)) {
+    const { ok, error } = await ensureContentScriptInjected(tabId, getState(tabId).scanId);
+    if (!ok) return { ok: false, why: error || 'inject' };
+    try {
+      await ensureOffscreenDocument();
+      id = crypto.randomUUID();
+      const r = await chrome.tabs.sendMessage(tabId, { action: 'layout', id });
+      if (!r?.ok) return { ok: false, why: r?.error || 'The page did not answer.' };
+      at = r.at;
+    } catch (err) {
+      return { ok: false, why: err?.message || String(err) };
+    }
+  }
+  try {
+    await ensureOffscreenDocument();
+    const r = await chrome.runtime.sendMessage({ target: 'impeccable-offscreen', action: 'view', kind, dataUrl, id });
+    // `at`: where the page's capture was taken, for its caller to hold against its picture.
+    return r?.data ? { ok: true, data: r.data, ...(at ? { at } : {}) } : { ok: false, why: r?.error || 'draw' };
+  } catch (err) {
+    return { ok: false, why: err?.message || String(err) };
+  }
+}
+
+// What the agent's own looks (walks/agent.js, Chrome only: it can't import this classic script) call directly, never
+// through a message any page or panel could send.
+globalThis.impeccableLooks = { align: alignTab, view: viewTab };
 
 // The Alignment lens's marks on a tab (REN-2750, content/align-overlay.js), asked for by the popup or side panel alone.
 // One lane per tab: a tab's show, focus, blur and clear run in the order asked, so a clear never overtakes a show
