@@ -737,7 +737,7 @@ https://impeccable.style
 
 This folder contains skills for all supported tools:
 
-  .cursor/    -> Cursor
+  .cursor/    -> Grok Build
   .claude/    -> Claude Code
   .devin/     -> Devin
   .dsh/       -> DeepSeek Harness
@@ -746,7 +746,7 @@ This folder contains skills for all supported tools:
   .agents/    -> Codex CLI (and hooks.json, the Antigravity design hook)
   .agent/     -> Antigravity
   .github/    -> GitHub Copilot
-  .grok/      -> Grok Build
+  .grok/      -> Grok Build TUI
   .hermes/    -> Hermes Agent
   .kiro/      -> Kiro
   .opencode/  -> OpenCode
@@ -990,7 +990,7 @@ async function build() {
       JSON.stringify(buildClaudePluginHooksManifest(), null, 2) + '\n',
     );
 
-    console.log('📦 Built Claude Code / Grok Build plugin subtree at ./plugin/');
+    console.log('📦 Built Claude Code / Grok Build TUI plugin subtree at ./plugin/');
   } else {
     console.log('📋 Skipped root harness and plugin sync (--skip-root-sync)');
   }
@@ -998,7 +998,10 @@ async function build() {
   // The public OpenAI plugin is a Codex artifact, not a copy of the tracked
   // Claude marketplace subtree. Build it on every source-first build so the
   // upload ZIP and local preview directory cannot drift behind provider output.
-  const openAiPluginRoot = stageOpenAIPlugin(ROOT_DIR, DIST_DIR);
+  const impeccableSkill = skills.find(s => s.name === 'impeccable');
+  const routerMatches = impeccableSkill?.body?.match(/^\| `[^`]+` \|/gm);
+  const commandCount = routerMatches ? routerMatches.length : undefined;
+  const openAiPluginRoot = stageOpenAIPlugin(ROOT_DIR, DIST_DIR, { commandCount });
   await createProviderZip(openAiPluginRoot, DIST_DIR, 'openai-plugin');
 
   const cursorPluginRoot = stageCursorPlugin(ROOT_DIR, DIST_DIR);

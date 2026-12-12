@@ -13,7 +13,7 @@ use url::Url;
 const PINS: &str = include_str!("../loop-checksums.txt");
 const BASE: &str = "https://github.com/pbakaus/impeccable/releases/download";
 const APP: &str = "Impeccable Loop.app";
-const USAGE: &str = "Usage: impeccable loop install [--version X.Y.Z] [--no-open] [--connect|--no-connect] [--taste|--no-taste]\n       impeccable loop update [--no-open]\n       impeccable loop connect [--agent claude|codex] [--taste|--no-taste] [--json]\n       impeccable loop connect --mcp-only [--agent claude|codex|cursor|copilot|opencode|antigravity] [--json]\n       impeccable loop status [--json]\n       impeccable loop disconnect\n";
+const USAGE: &str = "Usage: impeccable loop install [--version X.Y.Z] [--no-open] [--connect|--no-connect] [--taste|--no-taste]\n       impeccable loop update [--no-open]\n       impeccable loop connect [--agent claude|codex|antigravity] [--taste|--no-taste] [--json]\n       impeccable loop connect --upgrade|--check [--agent claude|codex|antigravity|cursor] [--json]\n       impeccable loop connect --mcp-only [--agent claude|codex|cursor|copilot|opencode|antigravity] [--json]\n       impeccable loop status [--json]\n       impeccable loop disconnect\n";
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -306,6 +306,9 @@ pub(crate) fn run(args: &[String], io: &mut Io) -> i32 {
 /// `run` on a given OS, so the commands people type are testable off macOS.
 fn run_on(args: &[String], io: &mut Io, os: &str) -> i32 {
     use crate::loop_connect::Taste;
+    if args.iter().any(|a| a == "--upgrade" || a == "--check") {
+        return run_upgrade(args, io, os);
+    }
     if args.iter().any(|a| a == "--mcp-only") {
         return run_mcp_only(args, io);
     }
@@ -365,12 +368,90 @@ fn run_on(args: &[String], io: &mut Io, os: &str) -> i32 {
         };
         return connect_then_taste(io, result, &connected, taste, "");
     }
+    let update = args.first().is_some_and(|a| a == "update");
     match run_inner(&inner, io, PINS, os) {
         Ok(message) => {
             io.out(&message);
             if install && !no_connect {
                 return after_install(io, connect, taste);
             }
+            if update {
+                let (upgraded, err) = crate::loop_connect::upgrade_after_update(io);
+                if !upgraded.is_empty() {
+                    io.out(&upgraded);
+                }
+                if let Some(e) = err {
+                    io.err(&format!("{}\n", e.trim_end()));
+                    return 1;
+                }
+            }
+            0
+        }
+        Err(e) => {
+            io.err(&format!("{e}\n"));
+            1
+        }
+    }
+}
+
+/// `loop connect --upgrade|--check [--agent claude|codex|antigravity|cursor] [--json]`:
+/// upgrade-only pass (or read-only check when `--check` is present) over every config
+/// folder that already carries Loop hooks, reporting per folder what hooks it had, what
+/// hooks it added (or would add), and whether it was skipped, plus this CLI's version.
+fn run_upgrade(args: &[String], io: &mut Io, os: &str) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
+    let check_only = args.iter().any(|a| a == "--check");
+    let version = crate::loop_connect::cli_version(io);
+    let rest: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--upgrade" && *a != "--check" && *a != "--json")
+        .collect();
+    let only = match rest.as_slice() {
+        ["connect"] => None,
+        ["connect", "--agent", h] => Some(*h),
+        _ => {
+            let e = format!(
+                "--upgrade and --check go with loop connect [--agent claude|codex|antigravity|cursor] [--json], and nothing else.\n{USAGE}"
+            );
+            if json {
+                io.out(&format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "ok": false,
+                        "cliVersion": version,
+                        "error": e.trim_end(),
+                    })
+                ));
+            } else {
+                io.err(&e);
+            }
+            return 1;
+        }
+    };
+    if let Err(e) = platform(io, os) {
+        if json {
+            io.out(&format!(
+                "{}\n",
+                serde_json::json!({
+                    "ok": false,
+                    "cliVersion": version,
+                    "error": e,
+                })
+            ));
+        } else {
+            io.err(&format!("{e}\n"));
+        }
+        return 1;
+    }
+    if json {
+        let (value, ok) = crate::loop_connect::upgrade_json(io, only, check_only);
+        io.out(&format!("{value}\n"));
+        return if ok { 0 } else { 1 };
+    }
+    match crate::loop_connect::upgrade_text(io, only, check_only) {
+        Ok(message) => {
+            io.out(&message);
             0
         }
         Err(e) => {
@@ -486,6 +567,11 @@ pub(crate) fn last_loop() -> Option<String> {
 /// and nothing is changed. The sign-in already succeeded, so nothing here fails it.
 pub(crate) fn after_login(io: &mut Io) {
     use std::io::IsTerminal;
+    // A sign-in kept in its own Impeccable home never offers to point this machine's agents at
+    // that home's binary; `add_mcp` already told the person why.
+    if crate::install_sign_in::own_home(&io.env) {
+        return;
+    }
     if check_platform(std::env::consts::OS).is_err() {
         return;
     }
@@ -534,8 +620,22 @@ pub(crate) fn after_login(io: &mut Io) {
                 set_last_loop(format!("{names} connected"));
             }
             Err(e) => {
-                steps.failed(io, &format!("Couldn't connect {names}: {e}"), &["You're signed in. Run impeccable loop connect again once that is sorted."]);
-                set_last_loop("not connected yet: impeccable loop connect".to_string());
+                // The report is a line per agent: each its own line under the heading, never one run-on sentence.
+                let mut lines: Vec<String> = e.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+                if !connected.is_empty() {
+                    let ok_names = connected
+                        .iter()
+                        .map(|h| crate::loop_connect::label(h))
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    steps.done(io, &format!("Connected {ok_names} to Loop (some agents skipped)"), &[]);
+                    steps.details(io, &lines);
+                    set_last_loop(format!("{ok_names} connected; finish the rest with impeccable loop connect"));
+                } else {
+                    lines.push("You're signed in. Run impeccable loop connect again once that is sorted.".into());
+                    steps.failed(io, "Couldn't connect to Loop", &lines.iter().map(String::as_str).collect::<Vec<_>>());
+                    set_last_loop("not connected yet: impeccable loop connect".to_string());
+                }
             }
         }
         if !connected.is_empty() {
@@ -550,10 +650,8 @@ pub(crate) fn after_login(io: &mut Io) {
         return;
     }
     if !(io.stdin_is_tty && std::io::stdout().is_terminal()) {
-        // The service's Next line already said this command: once is enough.
-        if impeccable_account::setup_status::named_loop_connect() {
-            return;
-        }
+        // Said once: login's closing setup lines leave out a Next naming the same command.
+        impeccable_account::setup_status::note_named_loop_connect();
         io.err(&format!(
             "Loop is installed. Connect {names} to it: impeccable loop connect\n"
         ));
@@ -594,7 +692,7 @@ fn connect_answer(bytes_read: usize, line: &str) -> bool {
         && matches!(line.trim().to_ascii_lowercase().as_str(), "" | "y" | "yes")
 }
 
-/// `loop status --json` and `loop connect [--agent claude|codex] --json`. `None` when
+/// `loop status --json` and `loop connect [--agent claude|codex|antigravity] --json`. `None` when
 /// the arguments are not one of those, so usage errors read as usual.
 fn run_json(
     args: &[String],

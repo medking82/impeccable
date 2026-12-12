@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { stageStore, storeManifest } from '../scripts/lib/extension-manifests.js';
+import { stageStore } from '../scripts/lib/extension-manifests.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = JSON.parse(readFileSync(path.join(ROOT, 'extension/manifest.json'), 'utf8'));
@@ -23,12 +23,14 @@ describe('agent host', () => {
     assert.ok(MANIFEST.permissions.includes('nativeMessaging'));
   });
 
-  it('stays out of the store build until its own submission', () => {
-    assert.equal(storeManifest(MANIFEST).permissions.includes('nativeMessaging'), false);
+  // The store build carries the agent's line to the CLI as well as Live's to Loop (REN-2053, REN-3189; ruled 8 Dec:
+  // a core draw). Its build switch is on there, held to production like the rest.
+  it('is switched on in the store build', () => {
     const root = path.join(mkdtempSync(path.join(tmpdir(), 'impeccable-agent-')), 'extension');
     try {
       stageStore(path.join(ROOT, 'extension'), root);
-      assert.equal(JSON.parse(readFileSync(path.join(root, 'manifest.json'), 'utf8')).permissions.includes('nativeMessaging'), false);
+      assert.match(readFileSync(path.join(root, 'shared/build.js'), 'utf8'), /devHosts: false, agent: true/);
+      assert.match(readFileSync(path.join(root, 'walks/agent.js'), 'utf8'), /if \(BUILD\.agent && typeof chrome\.runtime\.connectNative === 'function'\)/);
     } finally {
       rmSync(path.dirname(root), { recursive: true, force: true });
     }
@@ -94,12 +96,22 @@ describe('agent session', () => {
   let url = 'about:blank';
   const fire = (method, params) => { for (const listener of listeners['debugger-event'] ?? []) listener({ tabId: 11 }, method, params); };
   const TREE = [
-    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Issues' }, childIds: ['2', '3', '5'] },
+    { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: 'Issues' }, childIds: ['2', '3', '5', '6', '8'] },
     { nodeId: '2', role: { value: 'heading' }, name: { value: 'Active issues' }, childIds: [] },
     { nodeId: '3', role: { value: 'generic' }, childIds: ['4'] },
     { nodeId: '4', role: { value: 'button' }, name: { value: 'New issue' }, backendDOMNodeId: 40, childIds: [] },
     { nodeId: '5', role: { value: 'textbox' }, name: { value: 'Password' }, value: { value: 'hunter22' }, backendDOMNodeId: 50, childIds: [] },
+    // The page that found REN-2935: a one-time-code box whose aria-label, id, class and text hold the code, and a card
+    // number field named by its number.
+    { nodeId: '6', role: { value: 'textbox' }, name: { value: '918273' }, description: { value: 'Code 918273' }, value: { value: '918273' }, properties: [{ name: 'focusable', value: { type: 'booleanOrUndefined', value: true } }, { name: 'keyshortcuts', value: { type: 'string', value: '918273' } }, { name: 'describedby', value: { type: 'idrefList', relatedNodes: [{ backendDOMNodeId: 61, text: '918273' }] } }], backendDOMNodeId: 60, childIds: ['7'] },
+    { nodeId: '7', role: { value: 'StaticText' }, name: { value: '918273' }, childIds: [] },
+    { nodeId: '8', role: { value: 'textbox' }, name: { value: 'Card 4242 4242 4242 4242' }, value: { value: '4242 4242 4242 4242' }, backendDOMNodeId: 80, childIds: [] },
   ];
+  const ELEMENTS = {
+    50: { nodeName: 'INPUT', attributes: ['type', 'password'] },
+    60: { nodeName: 'TEXTAREA', attributes: ['id', 'otp-918273', 'class', 'code-918273', 'aria-label', '918273', 'autocomplete', 'one-time-code'] },
+    80: { nodeName: 'INPUT', attributes: ['autocomplete', 'cc-number', 'aria-label', 'Card 4242 4242 4242 4242'] },
+  };
   const answers = {
     'Page.getFrameTree': () => ({ frameTree: { frame: { id: 'main', loaderId: 'l1', url } } }),
     'Page.navigate': ({ url: to }) => {
@@ -110,7 +122,7 @@ describe('agent session', () => {
     'Page.createIsolatedWorld': () => ({ executionContextId: 9 }),
     'Runtime.evaluate': () => ({ result: { value: {} } }),
     'Accessibility.getFullAXTree': () => ({ nodes: TREE }),
-    'DOM.describeNode': ({ backendNodeId }) => ({ node: backendNodeId === 50 ? { nodeName: 'INPUT', attributes: ['type', 'password'] } : { nodeName: 'BUTTON', attributes: [] } }),
+    'DOM.describeNode': ({ backendNodeId }) => ({ node: ELEMENTS[backendNodeId] ?? { nodeName: 'BUTTON', attributes: [] } }),
     'DOM.getBoxModel': () => ({ model: { border: [100, 200, 180, 200, 180, 240, 100, 240] } }),
     'Page.captureScreenshot': () => ({ data: btoa('still') }),
     'Page.getLayoutMetrics': () => metrics,
@@ -248,7 +260,9 @@ describe('agent session', () => {
     assert.equal(result.isError, undefined, tree);
     assert.match(tree, /heading "Active issues"/);
     assert.match(tree, /button "New issue" \[40\]/);
-    assert.doesNotMatch(tree, /hunter22/);
+    assert.doesNotMatch(tree, /hunter22|918273|4242/);
+    assert.match(tree, /textbox \(may hold a password, card or code: not read\) \[60\]/, 'the code box by its role only');
+    assert.match(tree, /textbox \(may hold a password, card or code: not read\) \[80\]/, 'the card field by its role only');
     assert.deepEqual([tabs.created, current().state, current().agent], [1, 'walking', true]);
     assert.deepEqual((await chrome.storage.local.get('agentSites')).agentSites, ['https://linear.app']);
   });
@@ -278,11 +292,11 @@ describe('agent session', () => {
       anchor: { selector: '.a', label: 'Pricing', kind: 'text', rect: { x: 100, y: 60, w: 220, h: 40 }, at: 100, measured_by: 'glyph ink' },
     });
     const findings = [...Array.from({ length: 22 }, (_, n) => finding(n, 'align.left')), finding(22, 'align.top'), finding(23, 'align.top')];
-    page.answer = (msg) => (msg.action === 'align' ? { measurement: { schema: 1, instrument: 'align', target: {}, devicePixelRatio: 2, findings, stats: { considered: [] } } } : undefined);
+    page.answer = (msg) => (msg.action === 'measure' && msg.instrument === 'align' ? { measurement: { schema: 1, instrument: 'align', target: {}, devicePixelRatio: 2, findings, stats: { considered: [] } } } : undefined);
     const at = page.asked.length;
     const result = await call('browser_look', { kind: 'align' });
     assert.equal(result.isError, undefined, said(result));
-    assert.deepEqual(page.asked.slice(at).map(([tab, msg]) => [tab, msg.action]), [[11, 'align']], 'the agent’s tab, no other');
+    assert.deepEqual(page.asked.slice(at).map(([tab, msg]) => [tab, msg.action]), [[11, 'measure']], 'the agent’s tab, no other');
     const answer = JSON.parse(said(result));
     assert.equal(answer.findings.length, 20);
     assert.deepEqual(answer.more, { 'align.left': 2, 'align.top': 2 });
@@ -295,7 +309,7 @@ describe('agent session', () => {
 
   it('measures nothing on a page it can’t check, as it pictures nothing there', async () => {
     const { driver } = await loaded;
-    page.answer = (msg) => (msg.action === 'align' ? { measurement: { schema: 1, findings: [] } } : undefined);
+    page.answer = (msg) => (msg.action === 'measure' ? { measurement: { schema: 1, findings: [] } } : undefined);
     const at = page.asked.length;
     driver.walk.lost = true;
     try {
@@ -325,7 +339,7 @@ describe('agent session', () => {
   // Edge 2 of the approved design (Loop answer 01a234ac): a page past the capture's caps is a plain refusal.
   it('refuses plainly a page it couldn’t capture', async () => {
     for (const error of ['page has more than 30000 elements', 'snapshot is 50331649 bytes (limit 50331648)']) {
-      page.answer = (msg) => (msg.action === 'align' || msg.action === 'layout' ? { error } : undefined);
+      page.answer = (msg) => (msg.action === 'measure' || msg.action === 'layout' ? { error } : undefined);
       for (const args of [{ kind: 'align' }, { kind: 'view', view: 'boxes' }]) {
         const result = await call('browser_look', args);
         assert.deepEqual([result.isError, said(result)], [true, 'Couldn’t measure this page.'], `${args.kind}: ${error}`);
@@ -406,6 +420,32 @@ describe('agent session', () => {
     assert.equal(result.isError, undefined, said(result));
     assert.equal(current().ask, null);
     assert.equal(url, 'https://figma.com/file/x');
+  });
+
+  // Greptile on #1932: an Always allow read the whole list, then wrote it back with its site, so a Remove saved in
+  // between came back. Every change goes through one writer, each reading the list as the one before it left it.
+  it('keeps a Remove made while an Always allow is being saved, and the Always allow too', async () => {
+    await loaded;
+    const { addSite, removeSite } = await import('../extension/walks/agent.js');
+    await chrome.storage.local.set({ agentSites: ['https://linear.app', 'https://figma.com'] });
+    const { get } = chrome.storage.local;
+    let release = null;
+    let held = true;
+    chrome.storage.local.get = async (key) => {
+      if (held) { held = false; await new Promise((resolve) => { release = resolve; }); }
+      return get.call(chrome.storage.local, key);
+    };
+    try {
+      const adding = addSite('https://notion.so');
+      const removing = removeSite('https://figma.com');
+      await until(() => release, 'the Always allow reading the list');
+      release();
+      await Promise.all([adding, removing]);
+      assert.deepEqual((await get.call(chrome.storage.local, 'agentSites')).agentSites, ['https://linear.app', 'https://notion.so']);
+    } finally {
+      chrome.storage.local.get = get;
+      await chrome.storage.local.set({ agentSites: ['https://linear.app', 'https://figma.com'] });
+    }
   });
 
   it('ends a session using a site the person takes out of Always allow', async () => {

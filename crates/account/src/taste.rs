@@ -29,7 +29,7 @@ pub fn wanted_for(io: &Io, focus: Option<&str>) -> bool {
         return false;
     }
     taste::read(&account.home.join(taste::cache_name(focus))).is_none_or(|v| {
-        v["repository"].as_str() != crate::health::github_repository(&io.cwd.to_string_lossy()).as_deref()
+        v["repository"].as_str() != crate::repo::github_repository(&io.cwd.to_string_lossy()).as_deref()
             || v["issuer"] != account.issuer
             || v["fetchedAt"].as_u64().is_none_or(|t| t > now() || now().saturating_sub(t) > 60)
     })
@@ -44,21 +44,29 @@ fn cache(body: &Value, issuer: &str, etag: Option<String>) -> Option<Value> {
     }
     let rules = if state == "ready" { taste::rules(&body["rules"]) } else { vec![] };
     let repository_rules = if state == "ready" { taste::rules(&body["repositoryRules"]) } else { vec![] };
-    let say = body["say"].as_str().unwrap_or_default().chars().filter(|c| !c.is_control())
+    let line = |key: &str| body[key].as_str().unwrap_or_default().chars().filter(|c| !c.is_control())
         .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let say = line("say");
+    // How to apply the rules, sent beside them by newer servers; empty when the server sends none.
+    let apply = if state == "ready" { line("apply") } else { String::new() };
     // The HTTP validator is the server's revision. Servers without one still
     // get a stable content revision, independent of fetchedAt and cache location.
     let rev = etag.clone().filter(|v| !v.is_empty()).unwrap_or_else(|| {
         use sha2::{Digest, Sha256};
-        Sha256::digest(json!([state, rules, repository_rules, say, state == "ready" && body["paused"] == true]).to_string().as_bytes())
+        let mut parts = json!([state, rules, repository_rules, say, state == "ready" && body["paused"] == true]);
+        // Revisions of replies without it stay as they were.
+        if !apply.is_empty() { parts.as_array_mut().unwrap().push(json!(apply)); }
+        Sha256::digest(parts.to_string().as_bytes())
             .iter().map(|b| format!("{b:02x}")).collect()
     });
     Some(json!({
         "version": 1, "fetchedAt": now(), "etag": etag.unwrap_or_default(),
         "issuer": issuer, "state": state, "rules": rules,
-        "repositoryRules": repository_rules, "say": say, "rev": rev,
+        "repositoryRules": repository_rules, "say": say, "apply": apply, "rev": rev,
         // Ready with the person's own taste paused: only the repository's rules apply.
         "paused": state == "ready" && body["paused"] == true,
+        // A distilled principle is in the served slice: context prints TASTE_SETTLED.
+        "settled": state == "ready" && body["settled"] == true,
     }))
 }
 
@@ -110,7 +118,7 @@ pub(crate) fn login_needed(env: &std::collections::HashMap<String, String>) -> S
 
 /// Foreground reads and the detached worker share validators, fallback and locks.
 fn refresh(focus: Option<&str>, io: &Io) -> Result<Value, String> {
-    let repository = crate::health::github_repository(&io.cwd.to_string_lossy());
+    let repository = crate::repo::github_repository(&io.cwd.to_string_lossy());
     let account = Account::from_env(&io.env)?;
     let store = Store::new(&account);
     let state = store.state().filter(|s| s.signed_in && s.taste).ok_or_else(|| login_needed(&io.env))?;
@@ -120,8 +128,9 @@ fn refresh(focus: Option<&str>, io: &Io) -> Result<Value, String> {
     let snapshot = taste::read(&path);
     let previous = snapshot.clone().filter(|v| v["issuer"] == account.issuer && v["repository"].as_str() == repository.as_deref());
     // Upgrade pre-foreground caches with a full response so say and rev exist.
-    // A cache written before `paused` existed fetches one full reply, so a pause isn't hidden behind 304s.
-    let etag = previous.as_ref().filter(|v| v["say"].is_string() && v["rev"].is_string() && v["paused"].is_boolean())
+    // A cache written before `paused`, `settled` or `apply` existed fetches one full reply, so none of them
+    // hides behind 304s.
+    let etag = previous.as_ref().filter(|v| v["say"].is_string() && v["rev"].is_string() && v["paused"].is_boolean() && v["settled"].is_boolean() && v["apply"].is_string())
         .and_then(|v| v["etag"].as_str());
     let mut url = url::Url::parse(&format!("{}/cli/v1/taste?limit=12", account.issuer)).unwrap();
     if let Some(repository) = &repository { url.query_pairs_mut().append_pair("repository", repository); }
@@ -178,6 +187,20 @@ mod tests {
         let mut paused = body.clone();
         paused["paused"] = json!(true);
         assert_ne!(cache(&body, "https://i.invalid", None).unwrap()["rev"], cache(&paused, "https://i.invalid", None).unwrap()["rev"]);
+    }
+
+    #[test]
+    fn settled_is_kept_only_for_a_ready_taste_that_says_so() {
+        // Catches (REN-3182): the service's `settled` dropped on the way into the cache context reads.
+        let ready = json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":true});
+        assert_eq!(cache(&ready, "https://i.invalid", None).unwrap()["settled"], true);
+        for body in [
+            json!({"version":1, "state":"ready", "rules":[], "say":""}),
+            json!({"version":1, "state":"ready", "rules":[], "say":"", "settled":"true"}),
+            json!({"version":1, "state":"empty", "rules":[], "say":"", "settled":true}),
+        ] {
+            assert_eq!(cache(&body, "https://i.invalid", None).unwrap()["settled"], false, "{body}");
+        }
     }
 
     #[test]
@@ -294,17 +317,52 @@ fn run_read(args: &[String], io: &mut Io) -> i32 {
                 if value["state"] != "ready" { io.out(&format!("Taste is {}.\n", value["state"].as_str().unwrap_or("off"))); }
                 // The person paused their own taste; the repository's rules still apply.
                 if value["paused"] == true { io.out("Your own taste is paused; these are this repository's rules.\n"); }
-                for rule in taste::rules(&value["rules"]).into_iter().chain(taste::rules(&value["repositoryRules"])) {
+                let all_rules: Vec<_> = taste::rules(&value["rules"])
+                    .into_iter()
+                    .chain(taste::rules(&value["repositoryRules"]))
+                    .collect();
+                for rule in &all_rules {
                     let label = if rule["direction"] == "prefer" { "Prefer" } else { "Avoid" };
                     io.out(&format!("- {label}: {}\n", rule["text"].as_str().unwrap_or_default()));
                 }
-                if let Some(say) = value["say"].as_str().filter(|s| !s.is_empty()) { io.out(&format!("{say}\n")); }
+                if !all_rules.is_empty() {
+                    if let Some(say) = value["say"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(line) = format_say_for_text(say) {
+                            io.out(&format!("{line}\n"));
+                        }
+                    }
+                    if let Some(apply) = value["apply"].as_str().filter(|s| !s.is_empty()) {
+                        io.out(&format!("{apply}\n"));
+                    }
+                }
                 io.out(&format!("rev: {}\n", value["rev"].as_str().unwrap_or_default()));
             }
             0
         }
         Err(message) => { io.err(&format!("{message}\n")); 1 }
     }
+}
+
+/// Format the server's `say` line for plain-text output so literal `<...>`
+/// placeholders (such as `Applied your taste: <the rule>`) are never printed
+/// raw as if unexpanded.
+fn format_say_for_text(say: &str) -> Option<String> {
+    let trimmed = say.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let (Some(open), Some(close)) = (trimmed.find('<'), trimmed.rfind('>')) {
+        if open < close {
+            let prefix = trimmed[..open].trim();
+            if !prefix.is_empty() {
+                return Some(format!(
+                    "When a choice follows one of these rules, say \"{prefix}\" followed by the rule."
+                ));
+            }
+            return None;
+        }
+    }
+    Some(trimmed.to_string())
 }
 
 fn read_command(args: &[String], io: &Io) -> Result<Value, String> {
@@ -338,9 +396,11 @@ fn read_command(args: &[String], io: &Io) -> Result<Value, String> {
     if rev.as_str().is_some_and(|rev| Some(rev) == since) {
         return Ok(json!({"unchanged":true, "rev":rev}));
     }
-    Ok(json!({"state":value["state"], "rules":value["rules"],
+    let mut out = json!({"state":value["state"], "rules":value["rules"],
         "repositoryRules":value["repositoryRules"], "say":value["say"], "rev":rev,
-        "paused":value["paused"] == true}))
+        "paused":value["paused"] == true});
+    if value["apply"].as_str().is_some_and(|s| !s.is_empty()) { out["apply"] = value["apply"].clone(); }
+    Ok(out)
 }
 
 fn note_body(args: &[String], io: &Io) -> Result<Value, String> {
@@ -372,7 +432,7 @@ fn note_body(args: &[String], io: &Io) -> Result<Value, String> {
         if body.get(key).is_none() { return Err(format!("--{key} is required.")); }
     }
     if body.get("repository").is_none() {
-        if let Some(repository) = crate::health::github_repository(&io.cwd.to_string_lossy()) { body["repository"] = repository.into(); }
+        if let Some(repository) = crate::repo::github_repository(&io.cwd.to_string_lossy()) { body["repository"] = repository.into(); }
     }
     if body.get("event").is_none() {
         // A serialized tuple preserves field boundaries and distinguishes absent values.

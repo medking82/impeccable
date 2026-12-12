@@ -57,7 +57,10 @@ jobs:
           if ! git merge --no-ff --no-commit FETCH_HEAD; then
             git rev-parse --verify -q MERGE_HEAD >/dev/null || exit 1
           fi
-          if ! git restore --source=HEAD --staged --worktree -- .github/workflows ||
+          # Resolve only workflow index stages first. A file deleted by the
+          # fork and modified upstream otherwise makes restore reject the tree.
+          if ! git add -A -- .github/workflows ||
+             ! git restore --source=HEAD --staged --worktree -- .github/workflows ||
              [ -n "$(git ls-files --unmerged)" ] ||
              ! git diff --cached --exit-code HEAD -- .github/workflows; then
             git merge --abort
