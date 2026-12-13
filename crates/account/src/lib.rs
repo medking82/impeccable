@@ -126,7 +126,9 @@ pub fn login_with_loop(
             // non-interactively so a user running `login` to recover from a
             // stuck Keychain prompt never hits it again.
             let secret = if s.backend == store::Backend::Keychain
-                && (chosen.file_until_signed || store::macos_unsigned_release())
+                && (chosen.backend == store::Backend::File
+                    || store::macos_unsigned_release()
+                    || store::no_keychain_prompt_in(env))
             {
                 store.try_secret_noninteractive(s).ok().flatten()?
             } else {
@@ -157,6 +159,7 @@ pub fn login_with_loop(
             signed_out_at: previous.as_ref().map(|s| s.signed_out_at).unwrap_or(0),
             file_until_signed: chosen.file_until_signed,
             pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         let secret = Secret {
             generation,
@@ -193,20 +196,34 @@ pub fn login_with_loop(
 pub fn logout(env: &HashMap<String, String>) -> Result<Option<Account>, String> {
     let account = Account::from_env(env)?;
     let store = Store::new(&account);
-    logout_with(&account, &store, |lock, state| {
-        store.sign_out(lock, state, store::Backend::File)
+    let no_prompt = store::no_keychain_prompt_in(env);
+    logout_with(&account, &store, no_prompt, |lock, state| {
+        if no_prompt {
+            store.sign_out_noninteractive(lock, state, store::Backend::File)
+        } else {
+            store.sign_out(lock, state, store::Backend::File)
+        }
     })
 }
 
 fn logout_with(
     account: &Account,
     store: &Store,
+    no_keychain_prompt: bool,
     sign_out: impl FnOnce(&store::Lock, Option<&store::State>) -> Result<(), String>,
 ) -> Result<Option<Account>, String> {
     let (was, revoke, sign_out_err) = {
         let lock = store.lock()?;
         let state = store.state();
-        let secret = state.as_ref().and_then(|s| store.secret(s));
+        let secret = state.as_ref().and_then(|s| {
+            if s.backend == store::Backend::Keychain
+                && (store::macos_unsigned_release() || no_keychain_prompt)
+            {
+                store.try_secret_noninteractive(s).ok().flatten()
+            } else {
+                store.secret(s)
+            }
+        });
         let was = state.as_ref().is_some_and(|s| s.signed_in);
         // Always a tombstone, even with nothing stored: a sign-in still
         // waiting in the browser sees the generation move and stops. Even if
@@ -262,12 +279,13 @@ pub fn run_login(args: &[String], io: &mut Io) -> i32 {
         io.out(LOGIN_USAGE);
         return 0;
     }
-    if unknown_args(args, &["--no-browser", "--force"], io, "login") {
+    if unknown_args(args, &["--no-browser", "--force", "--auth-only"], io, "login") {
         return 1;
     }
     let skip = if has_flag(args, "--force") { Skip::Never } else { Skip::UnlessStale };
+    let auth_only = has_flag(args, "--auth-only");
     plain_for_the_run(args, io);
-    match sign_in(io, has_flag(args, "--no-browser"), skip) {
+    match sign_in_with_options(io, has_flag(args, "--no-browser"), skip, false, auth_only) {
         LoginOutcome::Failed => 1,
         LoginOutcome::Already => 0,
         // The setup lines come from the caller, after its follow-ups (MCP, first scan, Loop), so they
@@ -319,11 +337,17 @@ enum Skip {
     AnyUsable,
 }
 
-fn sign_in(io: &mut Io, no_browser: bool, skip: Skip) -> LoginOutcome {
-    sign_in_with_loop(io, no_browser, skip, false)
+fn sign_in_with_loop(io: &mut Io, no_browser: bool, skip: Skip, loop_opt_in: bool) -> LoginOutcome {
+    sign_in_with_options(io, no_browser, skip, loop_opt_in, false)
 }
 
-fn sign_in_with_loop(io: &mut Io, no_browser: bool, skip: Skip, loop_opt_in: bool) -> LoginOutcome {
+fn sign_in_with_options(
+    io: &mut Io,
+    no_browser: bool,
+    skip: Skip,
+    loop_opt_in: bool,
+    auth_only: bool,
+) -> LoginOutcome {
     if skip != Skip::Never && already_signed_in(io, skip == Skip::UnlessStale) {
         return LoginOutcome::Already;
     }
@@ -351,6 +375,9 @@ fn sign_in_with_loop(io: &mut Io, no_browser: bool, skip: Skip, loop_opt_in: boo
         }
         if no_browser {
             io.out(&format!("{url}\n"));
+            // Flush immediately so callers reading stdout over a pipe receive the
+            // authorization URL before `pending.wait()` blocks on the loopback callback.
+            let _ = io.stdout.flush();
         } else if open_browser(url) {
             io.err(&format!(
                 // The link alone on its line, so a terminal that wraps it never splits it inside a sentence.
@@ -373,10 +400,14 @@ fn sign_in_with_loop(io: &mut Io, no_browser: bool, skip: Skip, loop_opt_in: boo
         };
         return match result {
             Ok(done) => {
-                // The plan's lines under the step, as the plain path prints them.
-                let ((), plan) = steps.held(io, |io| report_after_sign_in(io, &done, &env));
-                finish(io, waiting.take(), &format!("Signed in to {}", done.account.display_name()), true);
-                steps.details(io, &plan);
+                if auth_only {
+                    finish(io, waiting.take(), &format!("Signed in to {}", done.account.display_name()), true);
+                } else {
+                    // The plan's lines under the step, as the plain path prints them.
+                    let ((), plan) = steps.held(io, |io| report_after_sign_in(io, &done, &env));
+                    finish(io, waiting.take(), &format!("Signed in to {}", done.account.display_name()), true);
+                    steps.details(io, &plan);
+                }
                 LoginOutcome::SignedIn(done.account)
             }
             Err(e) => {
@@ -388,7 +419,9 @@ fn sign_in_with_loop(io: &mut Io, no_browser: bool, skip: Skip, loop_opt_in: boo
     match result {
         Ok(done) => {
             io.err(&format!("Signed in to {}.\n", done.account.display_name()));
-            report_after_sign_in(io, &done, &env);
+            if !auth_only {
+                report_after_sign_in(io, &done, &env);
+            }
             LoginOutcome::SignedIn(done.account)
         }
         Err(e) => {
@@ -536,7 +569,28 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
         }
     };
     let mut login = None;
-    let result = Session::load(&account).and_then(|mut s| {
+    let load = if json {
+        match Session::load_quietly_or_needed(&account) {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(reason)) => {
+                let v = serde_json::json!({
+                    "account_url": account.issuer,
+                    "signed_in": false,
+                    "sign_in_needed": reason.as_str(),
+                    "error": format!(
+                        "Sign-in stored in macOS Keychain needs re-authentication. {}",
+                        next_step::run_login(&io.env)
+                    ),
+                });
+                io.out(&format!("{v}\n"));
+                return 1;
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        Session::load(&account)
+    };
+    let result = load.and_then(|mut s| {
         login = Some(s.state.login);
         session::entitlement(&mut s)
     });
@@ -570,6 +624,10 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
                 }
             }
             Err(SessionError::NotSignedIn | SessionError::Expired) => {}
+            Err(SessionError::KeychainMigrationRefused(e)) => {
+                v["sign_in_needed"] = session::SignInNeeded::KeychainRefused.as_str().into();
+                v["error"] = e.clone().into();
+            }
             Err(e) => {
                 v["signed_in"] = true.into();
                 v["error"] = e.to_string().into();
@@ -600,6 +658,10 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
             io.err(&format!("Your sign-in expired. {}\n", next_step::run_login(&io.env)));
             1
         }
+        Err(SessionError::KeychainMigrationRefused(msg)) => {
+            io.err(&format!("{msg}\n"));
+            1
+        }
         Err(e) => {
             io.err(&format!(
                 "Signed in to {}, but couldn't reach it: {e}.\n",
@@ -610,7 +672,7 @@ pub fn run_whoami(args: &[String], io: &mut Io) -> i32 {
     }
 }
 
-const LOGIN_USAGE: &str = "Usage: impeccable login [--no-browser] [--force]
+const LOGIN_USAGE: &str = "Usage: impeccable login [--no-browser] [--force] [--auth-only]
 
 Set up Impeccable: installs the skills for your coding tools first if they aren't
 there yet (as `impeccable install -y` does), then signs in to your Impeccable
@@ -619,6 +681,7 @@ account in the browser. Already signed in, it says so and opens nothing.
 Options:
   --no-browser   Print the sign-in link on stdout instead of opening a browser
   --force        Sign in again even when already signed in
+  --auth-only    Sign in only; skip skill install, MCP setup, and post-login follow-ups
 ";
 
 /// Start the system browser on `url`. Never through a shell: the URL is an
@@ -740,6 +803,7 @@ mod plain_run_tests {
             signed_out_at: 0,
             file_until_signed: false,
             pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         let secret = store::Secret {
             generation: 1,
@@ -755,7 +819,7 @@ mod plain_run_tests {
         let uploads_file = store.dir().join("uploads.json");
         std::fs::write(&uploads_file, b"{}").unwrap();
 
-        let res = logout_with(&account, &store, |lock, prev| {
+        let res = logout_with(&account, &store, false, |lock, prev| {
             store.sign_out(lock, prev, store::Backend::File)?;
             Err("simulated keychain delete failure".into())
         });
@@ -798,6 +862,7 @@ mod plain_run_tests {
             signed_out_at: 0,
             file_until_signed: false,
             pending_file_cleanup: false,
+            keychain_migration_attempted: false,
         };
         store.write_state(&state).unwrap();
 
