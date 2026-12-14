@@ -283,7 +283,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                     crate::install_sign_in::migrate_keychain_after_update(&rest[1..], io);
                     crate::engine_cleanup::warn_stale_path_binaries(&rest[1..], io);
                 }
-                crate::install_sign_in::telemetry_notice(&rest[1..], io);
             }
             code
         }
@@ -306,12 +305,10 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         },
         "install" => {
             let code = impeccable_skills::run(args, io);
-            // Install ends with the usage-data question at most: no account, no plan (REN-3177).
             if code == 0 {
                 crate::hook_trust::after_install(rest, io, false);
                 register_browser_host(rest, io);
                 crate::engine_cleanup::consolidate_force(io, rest);
-                crate::install_sign_in::after_install(rest, io);
             }
             code
         }
@@ -322,7 +319,6 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
                 crate::engine_cleanup::consolidate_force(io, rest);
                 crate::install_sign_in::migrate_keychain_after_update(rest, io);
                 crate::engine_cleanup::warn_stale_path_binaries(rest, io);
-                crate::install_sign_in::telemetry_notice(rest, io);
             }
             code
         }
@@ -428,7 +424,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
             let stale: Vec<(String, String)> = if rest.iter().any(|a| a == "--help" || a == "-h") {
                 Vec::new()
             } else {
-                crate::engine_cleanup::find_stale_path_binaries(io)
+                crate::engine_cleanup::find_stale_path_binaries_cached(io)
                     .into_iter()
                     .map(|b| (b.path.display().to_string(), b.version))
                     .collect()
