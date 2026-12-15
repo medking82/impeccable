@@ -91,6 +91,7 @@ mod tests {
         let insufficient = SessionError::Api(crate::http::ApiError::Status {
             status: 403,
             code: Some("insufficient_scope".into()),
+            field: None,
         });
         let lines = [
             ("login", crate::sign_in_failed(&env, "the sign-in was cancelled")),
@@ -101,7 +102,7 @@ mod tests {
             ("taste", crate::taste::login_needed(&env)),
             ("journeys signed out", crate::journeys::signed_out(&env)),
             ("journeys expired", crate::journeys::expired(&env)),
-            ("journeys unreadable", crate::journeys::unreadable(&env, "permission denied")),
+            ("journeys unreadable", crate::journeys::unreadable(&env)),
         ];
         for (what, line) in lines {
             assert!(line.trim_end().ends_with(&end), "{what}: {line:?}");
