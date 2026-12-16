@@ -2206,7 +2206,7 @@ pub fn detector_detect_html_source(
 
 pub fn design_stale_note(rt: &Runtime) -> String {
     format!(
-        "{ENVELOPE_PREFIX} DESIGN.md is newer than .impeccable/design.json. Run {} document to refresh the design-system sidecar.",
+        "{ENVELOPE_PREFIX} The design-system sidecar may be out of date with DESIGN.md. Run {} document to refresh the design-system sidecar.",
         rt.impeccable_command
     )
 }
@@ -2353,13 +2353,14 @@ pub fn payload(text: &str, event_name: &str, harness: &str) -> String {
         out.insert("additional_context".into(), Value::String(text.to_string()));
     } else if harness == "github" {
         out.insert("additionalContext".into(), Value::String(text.to_string()));
-    } else if matches!(harness, "codex" | "gemini" | "hermes" | "antigravity") && event_name == "Stop" {
+    } else if matches!(harness, "codex" | "gemini" | "hermes" | "antigravity" | "pi") && event_name == "Stop" {
         // Codex shares Claude Code's PostToolUse additional-context shape,
         // but its Stop schema rejects unknown fields. Findings that should
         // continue the turn must be a top-level blocking decision (#603).
         // https://developers.openai.com/codex/hooks#stop
         // Hermes' pre_verify plugin hands this same shape to its verify gate.
         // Antigravity expects {"decision":"continue","reason":"..."} on Stop.
+        // Pi's extension turns it into a message that keeps the run going.
         if js::trim(text).is_empty() {
             return String::new();
         }
@@ -2457,6 +2458,7 @@ pub fn resolve_harness(rt: &Runtime, event: Option<&Map<String, Value>>) -> &'st
         Some("gemini") => return "gemini",
         Some("hermes") => return "hermes",
         Some("antigravity") => return "antigravity",
+        Some("pi") => return "pi",
         _ => {}
     }
     if let Some(ev) = event {

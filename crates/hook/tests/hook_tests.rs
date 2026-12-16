@@ -682,7 +682,7 @@ fn monorepo_design_batch_notes_follow_the_displayed_file() {
                 assert!(out.is_empty(), "{mode} must print nothing on a clean edit: {out}");
             } else {
                 assert!(out.contains("apps/a/src/probe.css"), "{mode}: {out}");
-                assert_eq!(out.contains("DESIGN.md is newer"), stale_app == "a", "{mode}: {out}");
+                assert_eq!(out.contains("sidecar may be out of date"), stale_app == "a", "{mode}: {out}");
             }
         }
     }
@@ -889,7 +889,7 @@ fn stop_output_respects_small_budget_and_stale_sidecar_notice() {
         assert!(text.contains("[side-tab]"), "{text}");
         assert!(text.contains("card.css"), "{text}");
         if stale {
-            assert_eq!(text.contains("DESIGN.md is newer"), true, "{text}");
+            assert_eq!(text.contains("sidecar may be out of date"), true, "{text}");
             let cache: Value = serde_json::from_str(&t.read(".impeccable/hook.cache.json")).unwrap();
             assert_eq!(cache["sessions"]["s1"]["designNoteShown"], json!(true));
         }
@@ -3111,19 +3111,29 @@ fn codex_stop_emits_decision_block() {
 fn hermes_harness_shapes_each_pass() {
     // #1178: the Hermes plugin sets the harness explicitly and sends
     // Claude-shaped events; its pre_verify gate reads Codex's Stop shape.
-    let forced = rt_with("/p", env(&[("IMPECCABLE_HOOK_HARNESS", "hermes")]));
+    plugin_harness_shapes_each_pass("hermes");
+}
+
+#[test]
+fn pi_harness_shapes_each_pass() {
+    // The Pi extension does the same, and reads the Stop shape itself.
+    plugin_harness_shapes_each_pass("pi");
+}
+
+fn plugin_harness_shapes_each_pass(harness: &str) {
+    let forced = rt_with("/p", env(&[("IMPECCABLE_HOOK_HARNESS", harness)]));
     let claude = json!({ "hook_event_name": "Stop", "session_id": "s" }).as_object().cloned().unwrap();
-    assert_eq!(resolve_harness(&forced, Some(&claude)), "hermes");
-    assert_eq!(payload("findings", "Stop", "hermes"), r#"{"decision":"block","reason":"findings"}"#);
-    assert_eq!(payload("  ", "Stop", "hermes"), "");
+    assert_eq!(resolve_harness(&forced, Some(&claude)), harness);
+    assert_eq!(payload("findings", "Stop", harness), r#"{"decision":"block","reason":"findings"}"#);
+    assert_eq!(payload("  ", "Stop", harness), "");
     assert_eq!(
-        payload("t", "PostToolUse", "hermes"),
+        payload("t", "PostToolUse", harness),
         r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"t"}}"#
     );
 
     let t = Tmp::new();
     let cwd = t.path();
-    let r = rt_with(&cwd, env(&[("IMPECCABLE_HOOK_HARNESS", "hermes")]));
+    let r = rt_with(&cwd, env(&[("IMPECCABLE_HOOK_HARNESS", harness)]));
     let css = t.write("src/a.css", SIDE_TAB_CSS);
     let edit = json!({
         "session_id": "h1", "cwd": cwd, "hook_event_name": "PostToolUse",
@@ -3131,7 +3141,7 @@ fn hermes_harness_shapes_each_pass() {
     })
     .to_string();
     let quiet = hook::run_hook(&r, &edit);
-    assert_eq!(audit_str(&quiet.audit, "harness"), Some("hermes"));
+    assert_eq!(audit_str(&quiet.audit, "harness"), Some(harness));
     assert!(!quiet.stdout.contains("[side-tab]"), "side-tab is deferred to Stop: {}", quiet.stdout);
     let stop = stop_event(&cwd, "h1");
     let deep = hook::run_stop_hook(&r, &stop);
@@ -4097,6 +4107,31 @@ fn status_and_on_recognize_enabled_hermes_plugins() {
 }
 
 #[test]
+fn status_and_on_recognize_an_installed_pi_extension() {
+    // In the project's `.pi`, and in Pi's agent dir under the home dir.
+    for base in [".pi", "home/.pi/agent"] {
+        let t = Tmp::new();
+        let cwd = t.path();
+        let home = t.0.join("home").to_string_lossy().into_owned();
+        let extension = format!("{base}/extensions/impeccable-design-hook/index.js");
+        t.write(&extension, "");
+        t.write(&format!("{base}/skills/impeccable/scripts/impeccable"), "#!/bin/sh\n");
+        let r = rt_with(&cwd, env(&[("HOME", &home), ("USERPROFILE", &home)]));
+        let (status, _, _) = admin_run(&r, &["status"]);
+        assert!(status.contains("wiring .pi: wired (extension)"), "{status}");
+        assert!(!status.contains("not wired in any harness"), "{status}");
+        let (out, _, _) = admin_run(&r, &["on"]);
+        assert!(out.contains("Pi design hook extension is already installed"), "{out}");
+        assert!(!out.contains("No design harness is wired"), "{out}");
+        std::fs::remove_file(t.0.join(&extension)).unwrap();
+        let (status, _, _) = admin_run(&r, &["status"]);
+        assert!(status.contains("not wired in any harness"), "{status}");
+        let (out, _, _) = admin_run(&r, &["on"]);
+        assert!(out.contains("No design harness is wired"), "{out}");
+    }
+}
+
+#[test]
 fn status_and_on_recognize_enabled_claude_plugin_and_recent_hook_cache() {
     let t = Tmp::new();
     let cwd = t.path();
@@ -4375,7 +4410,7 @@ fn ren_2921_sidecar_stale_nag_and_full_footer_fire_at_most_once_per_session() {
 
     let a = t.write("src/a.css", ".a { color: #ff00aa; }\n");
     let first = hook::run_hook(&r, &edit_event(&cwd, &a, "captain"));
-    assert!(first.stdout.contains("DESIGN.md is newer"), "first emit shows stale note: {}", first.stdout);
+    assert!(first.stdout.contains("sidecar may be out of date"), "first emit shows stale note: {}", first.stdout);
     assert!(first.stdout.contains("ask before `ignore-file`/`ignore-rule`"), "first emit shows trimmed full footer: {}", first.stdout);
     assert!(directive_footer(&r, false).len() < 320, "trimmed full footer stays concise");
 
@@ -4389,7 +4424,7 @@ fn ren_2921_sidecar_stale_nag_and_full_footer_fire_at_most_once_per_session() {
     let b = t.write("src/b.css", ".b { color: #ee11bb; }\n");
     let second = hook::run_hook(&r, &edit_event(&cwd, &b, "captain"));
     assert!(second.stdout.contains("[design-system-color]"), "{}", second.stdout);
-    assert!(!second.stdout.contains("DESIGN.md is newer"), "sidecar nag must not repeat: {}", second.stdout);
+    assert!(!second.stdout.contains("sidecar may be out of date"), "sidecar nag must not repeat: {}", second.stdout);
     assert!(second.stdout.contains("Fix real issues, suppress false positives via `ignore-value`, or note why left."), "short footer survives eviction: {}", second.stdout);
 
     // Stop with a new deferred finding in "captain": still NO second sidecar nag, SHORT footer.
@@ -4397,7 +4432,7 @@ fn ren_2921_sidecar_stale_nag_and_full_footer_fire_at_most_once_per_session() {
     hook::run_hook(&r, &edit_event(&cwd, &c, "captain"));
     let stop = hook::run_stop_hook(&r, &stop_event(&cwd, "captain"));
     assert!(stop.stdout.contains("[side-tab]"), "{}", stop.stdout);
-    assert!(!stop.stdout.contains("DESIGN.md is newer"), "Stop must not repeat sidecar nag: {}", stop.stdout);
+    assert!(!stop.stdout.contains("sidecar may be out of date"), "Stop must not repeat sidecar nag: {}", stop.stdout);
     assert!(stop.stdout.contains("Fix real issues, suppress false positives via `ignore-value`, or note why left."), "{}", stop.stdout);
 
     // Editing a SECOND project in the same session also does NOT repeat the
@@ -4413,7 +4448,7 @@ fn ren_2921_sidecar_stale_nag_and_full_footer_fire_at_most_once_per_session() {
     let d = t2.write("src/d.css", ".d { color: #ff00aa; }\n");
     let cross = hook::run_hook(&r2, &edit_event(&cwd2, &d, "captain"));
     assert!(cross.stdout.contains("[design-system-color]"), "{}", cross.stdout);
-    assert!(!cross.stdout.contains("DESIGN.md is newer"), "cross-project edit must not repeat sidecar nag: {}", cross.stdout);
+    assert!(!cross.stdout.contains("sidecar may be out of date"), "cross-project edit must not repeat sidecar nag: {}", cross.stdout);
     assert!(cross.stdout.contains("Fix real issues, suppress false positives via `ignore-value`, or note why left."), "cross-project edit keeps short footer: {}", cross.stdout);
 }
 
@@ -4491,7 +4526,7 @@ fn ren_2921_parallel_edits_do_not_repeat_full_footer_or_sidecar_notice() {
     for (i, out) in outputs.iter().enumerate() {
         assert!(out.contains("[design-system-color]"), "worker {i} should emit finding: {out}");
     }
-    let stale_count = outputs.iter().filter(|o| o.contains("DESIGN.md is newer")).count();
+    let stale_count = outputs.iter().filter(|o| o.contains("sidecar may be out of date")).count();
     let full_footer_count = outputs
         .iter()
         .filter(|o| o.contains("ask before `ignore-file`/`ignore-rule`"))
@@ -5428,4 +5463,71 @@ fn nested_repo_hook_enabled_and_per_edit_rules_override_parent_config() {
         "Stop must honor nested repo-c enabled: true even when parent disables hooks: {}",
         stop_res.stdout
     );
+}
+
+#[test]
+fn design_sidecar_notice_uses_content_instead_of_checkout_timestamps() {
+    let t = Tmp::new();
+    let cwd = t.path();
+    t.write("package.json", "{}");
+    let source = "---\nname: Test\n---\n";
+    let design = t.write("DESIGN.md", source);
+    let sidecar = json!({
+        "schemaVersion": 2,
+        "designMdFingerprint": impeccable_common::design_fingerprint::fingerprint(source.as_bytes()),
+    });
+    t.write(".impeccable/design.json", &sidecar.to_string());
+    let set_time = |seconds| {
+        std::fs::File::options()
+            .write(true)
+            .open(&design)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap()
+    };
+    set_time(2_000_000_000);
+    assert!(
+        !design_system_options(&read_config(&cwd), &cwd).md_newer_than_json(),
+        "unchanged checkout must not be flagged stale"
+    );
+    t.write("DESIGN.md", &format!("{source}\nChanged guidance.\n"));
+    set_time(100);
+    assert!(
+        design_system_options(&read_config(&cwd), &cwd).md_newer_than_json(),
+        "changed bytes with older mtime must be flagged stale"
+    );
+    t.write("DESIGN.md", source);
+    assert!(
+        !design_system_options(&read_config(&cwd), &cwd).md_newer_than_json(),
+        "restoring original bytes clears stale"
+    );
+    t.write(".impeccable/design.json", "{}");
+    set_time(2_000_000_000);
+    assert!(
+        design_system_options(&read_config(&cwd), &cwd).md_newer_than_json(),
+        "legacy unstamped sidecar retains timestamp fallback"
+    );
+    set_time(100);
+    assert!(
+        !design_system_options(&read_config(&cwd), &cwd).md_newer_than_json(),
+        "older legacy source stays current"
+    );
+}
+
+#[test]
+fn design_sidecar_fingerprint_compares_raw_source_bytes() {
+    let t = Tmp::new();
+    let cwd = t.path();
+    t.write("package.json", "{}");
+    let source = b"---\nname: Test\n---\n\xff\n";
+    std::fs::write(std::path::Path::new(&cwd).join("DESIGN.md"), source).unwrap();
+    t.write(
+        ".impeccable/design.json",
+        &json!({
+            "schemaVersion": 2,
+            "designMdFingerprint": impeccable_common::design_fingerprint::fingerprint(source),
+        })
+        .to_string(),
+    );
+    assert!(!design_system_options(&read_config(&cwd), &cwd).md_newer_than_json());
 }

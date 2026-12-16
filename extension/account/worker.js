@@ -38,8 +38,24 @@ const chosen = chrome.storage.local.get('accountServer').then(({ accountServer }
 }, () => undefined).then(() => session.recover()).catch(() => undefined);
 // Signed in with Impeccable Pro, the toolbar icon opens the side panel rather than the popup: from the worker's start,
 // by the server's word (`status`); out of its reach, by the sign-in kept on disk.
+// Signed-out installs make zero network calls on worker cold start (MV3 wakes workers on every tab/navigation event).
 // The worker's start is also a check-in for journeys an agent asked for (waiting.js).
-void chosen.then(() => status()).then((answer) => checkedIn(answer, { start: true })).catch(() => undefined);
+void chosen.then(async () => {
+  if (!(await session.signedIn().catch(() => false))) {
+    admit(false);
+    void agent.keep(false).catch(() => undefined);
+    return;
+  }
+  const answer = await status();
+  checkedIn(answer, { start: true });
+}).catch(() => undefined);
+
+const backoffKey = (at) => `meBackoff:${at}`;
+const meBackoffStore = {
+  async get(at) { return (await chrome.storage.session?.get(backoffKey(at)).catch(() => ({})))?.[backoffKey(at)] ?? null; },
+  async set(at, value) { await chrome.storage.session?.set({ [backoffKey(at)]: value }).catch(() => undefined); },
+  async clear(at) { await chrome.storage.session?.remove(backoffKey(at)).catch(() => undefined); },
+};
 
 const session = createSession({
   fetch: (...args) => fetch(...args),
@@ -47,11 +63,12 @@ const session = createSession({
   issuer: () => issuer,
   launch: (url) => chrome.identity.launchWebAuthFlow({ url, interactive: true }),
   redirectUri: chrome.identity.getRedirectURL('callback'),
+  backoff: meBackoffStore,
 });
 
 /**
- * Journeys the person's own agent asked for, started with no notice and no press on sites they always allow (REN-3189,
- * waiting.js). Only where the agent's own line is on (shared/build.js `agent`): the store build holds it, as it holds
+ * Journeys the person's own agent asked for, started with no question and no press on sites they always allow
+ * (waiting.js). Only where the agent's own line is on (shared/build.js `agent`): the store build holds it, as it holds
  * the bridge, until REN-2053's Pro check. The list is the bridge's own (walks/agent.js `SITES_KEY`), exact origins.
  */
 const SITES = 'agentSites';
@@ -86,7 +103,7 @@ const auto = BUILD.agent ? {
   },
   /**
    * The side panel's site question, for a journey waiting on a site not always allowed yet (waiting.js): asked for the
-   * person's agent, whose list Always allow writes to, as the notice says.
+   * person's agent, whose list Always allow writes to.
    */
   ask: (origin) => askJourney(origin, agentName()),
   withdraw: withdrawJourney,
@@ -104,10 +121,37 @@ const live = serveLive({ session, chosen, signIn: () => ANSWERS['sign-in']() });
 const loop = serveLoop({ session, chosen, issuer: () => issuer, live: () => liveState(session), start: live.start, notice: live.notice, probe: UNPACKED });
 // A build without these permissions has no such APIs: the rest of the worker (the detector, walks) still starts.
 chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === ALARM) void chosen.then(() => agent.checkIn()); });
-// An agent's line to the CLI keeps this worker running, so a Pro that ended is heard of only by asking (`admit`).
-if (!UNPACKED) chrome.alarms?.onAlarm.addListener((alarm) => { if (alarm.name === HOST_ALARM) void status().catch(() => undefined); });
-chrome.notifications?.onButtonClicked.addListener((notice, button) => { void chosen.then(() => agent.pressed(notice, button)).catch(() => undefined); });
-chrome.notifications?.onClicked.addListener((notice) => { void chosen.then(() => agent.pressed(notice)).catch(() => undefined); });
+// An agent's line to the CLI keeps this worker running, so a Pro that ended is heard of by re-checking periodically
+// (throttled to every 10 minutes instead of every 1-minute local host retry, and skipped entirely when signed out).
+const HOST_STATUS_EVERY_MS = 10 * 60_000;
+const hostStatusKey = (at = issuer) => `hostStatusAt:${at}`;
+let lastHostStatus = { at: null, ts: 0 };
+const readHostStatusAt = async (at) => {
+  if (lastHostStatus.at === at && lastHostStatus.ts > 0) return lastHostStatus.ts;
+  const saved = (await chrome.storage.session?.get(hostStatusKey(at)).catch(() => ({})))?.[hostStatusKey(at)];
+  const ts = Number.isFinite(saved) ? saved : 0;
+  lastHostStatus = { at, ts };
+  return ts;
+};
+const markHostStatusAt = async (at, ts) => {
+  lastHostStatus = { at, ts };
+  if (ts > 0) await chrome.storage.session?.set({ [hostStatusKey(at)]: ts }).catch(() => undefined);
+  else await chrome.storage.session?.remove(hostStatusKey(at)).catch(() => undefined);
+};
+if (!UNPACKED) chrome.alarms?.onAlarm.addListener((alarm) => {
+  if (alarm.name !== HOST_ALARM) return;
+  void chosen.then(async () => {
+    if (!(await session.signedIn().catch(() => false))) {
+      admit(false);
+      void agent.keep(false).catch(() => undefined);
+      return;
+    }
+    const at = issuer;
+    const prev = await readHostStatusAt(at);
+    if (Date.now() - prev < HOST_STATUS_EVERY_MS) return;
+    await status();
+  }).catch(() => undefined);
+});
 /** Signed in with Pro, by the server's word now: true, false, or null when it is not known (out of reach). */
 const proOf = (answer) => (answer.signedIn === false || answer.pro === false ? false : answer.signedIn === true && answer.pro === true ? true : null);
 /** A check-in for an `answer` that says signed in with Pro (waiting.js). */
@@ -121,8 +165,10 @@ let era = 0;
 /** What the popup is told of the account. */
 async function status() {
   const from = era;
+  const at = issuer;
   const answer = await account();
   const signedIn = await session.signedIn().catch(() => false);
+  if (signedIn && issuer === at && from === era) void markHostStatusAt(at, Date.now());
   const pro = signedIn ? proOf(answer) : null;
   void agent.keep(signedIn ? pro : false).catch(() => undefined);
   // The person's own agent over the CLI (walks/agent.js): only with Pro, and not while the server says sign-in is off.
@@ -391,6 +437,7 @@ const ANSWERS = {
     }
     era += 1;
     await clearNoApp(at);
+    await markHostStatusAt(at, 0);
     const answer = await status().then(checkedIn).then(welcome);
     if (answer.signedIn === true && answer.pro !== false) await Promise.resolve(chrome.storage.session?.set({ connected: true })).catch(() => undefined);
     return answer;
@@ -416,7 +463,7 @@ const ANSWERS = {
       await endAgentJourney().catch(() => undefined);
       const resume = loop?.accountChanging();
       try {
-        await chrome.storage.local.remove('appForSite').catch(() => undefined); await clearNoApp(at); await session.signOut(); await forgetting; await chrome.storage.session.set({ personaCreate: null });
+        await chrome.storage.local.remove('appForSite').catch(() => undefined); await clearNoApp(at); await markHostStatusAt(at, 0); await session.signOut(); await forgetting; await chrome.storage.session.set({ personaCreate: null });
       } finally { resume?.(); }
     } finally { leaving = false; era += 1; finished(); }
     return status();
@@ -442,7 +489,7 @@ const ANSWERS = {
       if (moved) era += 1;
       try {
         await chrome.storage.local.set({ accountServer: server });
-        if (moved) { hadPro = null; await forgetting; await chrome.storage.local.remove('appForSite').catch(() => undefined); }
+        if (moved) { hadPro = null; await markHostStatusAt(server, 0); await forgetting; await chrome.storage.local.remove('appForSite').catch(() => undefined); }
       } finally { resume?.(); }
     } finally { finished(); }
     return status().then(checkedIn);

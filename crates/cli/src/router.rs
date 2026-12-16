@@ -428,6 +428,7 @@ fn run_inner(args: &[String], io: &mut Io, pack: InstalledPack) -> i32 {
         }
         "embed-prompt" => impeccable_context::run_embed_prompt(rest, io),
         "signals" | "context-signals" => impeccable_context::run_signals(rest, io),
+        "design-sidecar" => impeccable_context::design_sidecar::run(rest, io),
         "doctor" => {
             let stale: Vec<(String, String)> = if rest.iter().any(|a| a == "--help" || a == "-h") {
                 Vec::new()
@@ -693,10 +694,12 @@ fn register_browser_host(args: &[String], io: &mut Io) {
 
 /// Whether this invocation is a scan the Pro engine may take over: the
 /// verbs that run rule packs (`detect`, its path shorthand, and the hooks).
-/// `detect --before` / `--kept` run no rules, and a Pro build older than
-/// those flags would ignore them and scan instead, so they stay here.
+/// `detect --before` / `--kept` / `--element` run no rules, and a Pro build
+/// older than those flags would ignore them and scan instead, so they stay here.
 pub fn is_scan(args: &[String], io: &Io) -> bool {
-    if args.iter().any(|a| a == "--before" || a == "--kept") {
+    if args.iter().any(|a| {
+        a == "--before" || a == "--kept" || a == "--element" || a.starts_with("--element=")
+    }) {
         return false;
     }
     match args.first().map(String::as_str) {
@@ -768,6 +771,7 @@ const KNOWN_VERBS: &[&str] = &[
     "embed-prompt",
     "signals",
     "context-signals",
+    "design-sidecar",
     "doctor",
     "design-compact",
     "design-lookup",
@@ -849,6 +853,8 @@ mod verb_tests {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert!(super::is_scan(&args(&["detect", "page.html"]), &io));
         assert!(!super::is_scan(&args(&["detect", "--before", "page.html"]), &io));
+        assert!(!super::is_scan(&args(&["detect", "--element", ".hero", "http://localhost:5173"]), &io));
+        assert!(!super::is_scan(&args(&["detect", "--element=.hero", "http://localhost:5173"]), &io));
         assert!(!super::is_scan(&args(&["detect", "--kept", "--json", "page.html"]), &io));
         assert!(!super::is_scan(&args(&["--kept", "page.html"]), &io));
     }

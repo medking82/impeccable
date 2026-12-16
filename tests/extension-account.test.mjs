@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
 import { CLIENT_ID, PRODUCTION, authorizeUrl, challengeFor, issuerAllowed, readCallback, readMetadata } from '../extension/account/flow.js';
-import { OFFER_DEADLINE_MS, createSession, idbStore } from '../extension/account/session.js';
+import { ME_BACKOFF_FIRST_MS, ME_BACKOFF_MAX_MS, OFFER_DEADLINE_MS, createSession, idbStore } from '../extension/account/session.js';
 
 const ISSUER = PRODUCTION;
 const REDIRECT = 'https://ext.chromiumapp.org/callback';
@@ -16,7 +16,12 @@ const META = {
   // A server that offers sign-in, as staging does; the off and missing cases are tested on their own.
   impeccable_sign_in_open: true,
 };
-const json = (status, body) => ({ status, ok: status >= 200 && status < 300, json: async () => body });
+const json = (status, body, headers = {}) => ({
+  status,
+  ok: status >= 200 && status < 300,
+  headers: { get: (name) => headers[String(name).toLowerCase()] ?? null },
+  json: async () => body,
+});
 
 describe('account sign-in flow', () => {
   it('asks for a code with an S256 challenge of its verifier, for the extension resource', async () => {
@@ -99,9 +104,10 @@ const metaOf = (at) => ({ ...META, issuer: at, authorization_endpoint: `${at.rep
 // `offered`: the server's `impeccable_sign_in_open`, 'missing' to leave the field out, or 'retired' for only the CLIs'
 // install pitch (`impeccable_sign_in_offered: true`, REN-3177); `stalls`: its metadata
 // never answers.
-function harness({ grant = null, me = 401, offered = true, stalls = false, launched, issuers = [ISSUER], gated = true, codeRefused = false, scopes } = {}) {
+function harness({ grant = null, metaStatus = 200, offered = true, extSignIn, stalls = false, launched, issuers = [ISSUER], gated = true, codeRefused = false, scopes } = {}) {
   const sent = [];
   const disk = new Map(grant ? [[grant.issuer, grant]] : []);
+  const backoffDisk = new Map();
   const gates = [];
   // The token server's books: refresh tokens it takes (one just used it takes again, as the real one does for a
   // while), and those it was told to end.
@@ -115,10 +121,14 @@ function harness({ grant = null, me = 401, offered = true, stalls = false, launc
   const server = {};
   for (const at of issuers) {
     const { impeccable_sign_in_open: _, ...rest } = metaOf(at);
-    const meta = { ...(offered === 'retired' ? { ...rest, impeccable_sign_in_offered: true } : offered === 'missing' ? rest : { ...rest, impeccable_sign_in_open: offered }), ...(scopes ? { scopes_supported: scopes } : {}) };
+    const meta = {
+      ...(offered === 'retired' ? { ...rest, impeccable_sign_in_offered: true } : offered === 'missing' ? rest : { ...rest, impeccable_sign_in_open: offered }),
+      ...(typeof extSignIn === 'boolean' ? { impeccable_extension_sign_in: extSignIn } : {}),
+      ...(scopes ? { scopes_supported: scopes } : {}),
+    };
     const issue = () => { issued += 1; live.add(`refresh-${at}-${issued}`); return json(200, { token_type: 'Bearer', access_token: `access-${at}-${issued}`, refresh_token: `refresh-${at}-${issued}`, expires_in: 900 }); };
     Object.assign(server, {
-      [`${at}/.well-known/oauth-authorization-server`]: () => (stalls ? new Promise(() => {}) : json(200, meta)),
+      [`${at}/.well-known/oauth-authorization-server`]: () => (stalls ? new Promise(() => {}) : json(metaStatus, meta)),
       [meta.token_endpoint]: (init) => {
         const body = new URLSearchParams(String(init.body));
         if (body.get('grant_type') === 'refresh_token' && !live.has(body.get('refresh_token'))) return json(400, { error: 'invalid_grant' });
@@ -130,8 +140,6 @@ function harness({ grant = null, me = 401, offered = true, stalls = false, launc
         const token = new URLSearchParams(String(init.body)).get('token'); live.delete(token); ended.push(token); return json(200, {});
       },
       [`${at}/extension/v1/me`]: (init) => (init.headers?.authorization ? json(200, { email: 'mira@example.com', name: 'Mira', pro: true }) : json(401, {})),
-      // The availability probe, marked so the server's logs tell its 401 from a real one.
-      [`${at}/extension/v1/me?probe=1`]: () => json(me, {}),
       [`${at}/extension/v1/setup`]: () => json(200, { places: [{ kind: 'loop', state: 'on' }] }),
       [`${at}/extension/v1/personas?can=hears`]: () => json(200, { personas: [] }),
       [`${at}/extension/v1/live/variants`]: () => json(liveAsked++ === 0 ? 401 : 200, {}),
@@ -139,6 +147,7 @@ function harness({ grant = null, me = 401, offered = true, stalls = false, launc
   }
   const state = { use: issuers[0], now: 0 };
   const store = { get: async (key) => disk.get(key) ?? null, set: async (key, value) => { disk.set(key, value); }, clear: async (key) => { disk.delete(key); } };
+  const backoff = { get: async (key) => backoffDisk.get(key) ?? null, set: async (key, value) => { backoffDisk.set(key, value); }, clear: async (key) => { backoffDisk.delete(key); } };
   const answer = launched ?? (async (url) => `${REDIRECT}?code=code-0123456789&state=${new URL(url).searchParams.get('state')}&iss=${encodeURIComponent(state.use)}`);
   // A worker: `dies` names the step (a request's address, or `launch`) at which Chrome ends it. A request it dies on
   // reaches the server; its answer never comes back.
@@ -150,7 +159,7 @@ function harness({ grant = null, me = 401, offered = true, stalls = false, launc
       const answered = server[url](init);
       return dies(url) ? never : answered;
     };
-    return createSession({ fetch, store, issuer: () => state.use, redirectUri: REDIRECT, now: () => state.now, launch: (url) => (dies('launch') ? never : answer(url)) });
+    return createSession({ fetch, store, backoff, issuer: () => state.use, redirectUri: REDIRECT, now: () => state.now, launch: (url) => (dies('launch') ? never : answer(url)) });
   };
   const open = () => { for (const go of gates.splice(0)) go(); };
   return { session: boot(), boot, sent, disk, open, state, live, ended, revoking, server };
@@ -175,24 +184,73 @@ const fakeIndexedDB = (records, disk = {}) => {
 };
 
 describe('account session', () => {
-  // Sign-in is offered only when the door takes sign-ins (a 401 with no token) and the server says it is offering it:
-  // before launch, a missing field or any other answer reads as off, so nothing published invites anyone to sign in.
-  // No answer is not known (null), never yes: the caller asks again.
-  for (const [label, answer, offered, available] of [
-    ['a 401 and the offer on', 401, true, true],
-    ['a 401 with the offer off', 401, false, false],
-    ['a 401 and no word on the offer', 401, 'missing', false],
-    ['a 401 and only the CLIs\' install pitch on', 401, 'retired', false],
-    ['a 404 with the offer on', 404, true, false],
-    ['a 503 with the offer on', 503, true, null],
-    ['no answer', null, true, null],
+  // Sign-in availability comes from OAuth metadata (`impeccable_extension_sign_in`, falling back to
+  // `impeccable_sign_in_open`) with zero unauthenticated `/extension/v1/me` probes.
+  for (const [label, metaStatus, offered, extSignIn, available] of [
+    ['metadata 200 with sign-in open', 200, true, undefined, true],
+    ['metadata 200 with extension sign-in explicitly off', 200, true, false, false],
+    ['metadata 200 with extension sign-in explicitly on', 200, false, true, true],
+    ['metadata 200 with the offer off', 200, false, undefined, false],
+    ['metadata 200 and no word on the offer', 200, 'missing', undefined, false],
+    ['metadata 200 and only the CLIs\' install pitch on', 200, 'retired', undefined, false],
+    ['metadata 404', 404, true, undefined, false],
+    ['metadata 503', 503, true, undefined, null],
+    ['no answer', null, true, undefined, null],
   ]) {
-    it(`takes ${label} as sign-in ${available ? 'on offer' : available === false ? 'off' : 'not known'}`, async () => {
-      const { session, sent } = harness({ me: answer ?? 404, offered });
-      if (answer === null) sent.push = () => { throw new TypeError('offline'); };
+    it(`takes ${label} as sign-in ${available ? 'on offer' : available === false ? 'off' : 'not known'} without probing /me`, async () => {
+      const { session, sent } = harness({ metaStatus: metaStatus ?? 404, offered, extSignIn });
+      if (metaStatus === null) sent.push = () => { throw new TypeError('offline'); };
       assert.equal(await session.available(), available);
+      assert.equal(sent.filter((s) => s.url.includes('/extension/v1/me')).length, 0, 'never probes /extension/v1/me');
     });
   }
+
+  it('backs off /me in minutes (honoring Retry-After and surviving worker restart) on repeated 401s and clears on sign-in', async () => {
+    const { session, boot, sent, server, state } = harness({ grant: kept(), gated: false });
+    let retryAfter = '300';
+    server[`${ISSUER}/extension/v1/me`] = () => json(401, {}, retryAfter ? { 'retry-after': retryAfter } : {});
+
+    // First 401 (after refresh retry) respects Retry-After: 300 (5 minutes) instead of retrying immediately.
+    assert.equal(await session.me(), null);
+    const afterFirst = sent.filter((s) => s.url === `${ISSUER}/extension/v1/me`).length;
+    assert.equal(afterFirst, 2, 'initial attempt + one refresh retry');
+
+    // Repeated calls within 5 minutes — even across a simulated MV3 worker restart — send zero /me requests.
+    state.now += 4 * 60_000;
+    assert.equal(await session.me(), null);
+    const restarted = boot();
+    assert.equal(await restarted.me(), null);
+    assert.equal(sent.filter((s) => s.url === `${ISSUER}/extension/v1/me`).length, afterFirst, 'zero /me calls during Retry-After cooldown across restart');
+
+    // After 5 minutes, next 401 without Retry-After backs off exponentially (2m * 2^1 = 4m, then 8m, capped at 60m).
+    retryAfter = '';
+    state.now += 2 * 60_000;
+    assert.equal(await restarted.me(), null);
+    const afterSecond = sent.filter((s) => s.url === `${ISSUER}/extension/v1/me`).length;
+    assert.equal(afterSecond, afterFirst + 2);
+    state.now += ME_BACKOFF_FIRST_MS * 2 - 1000;
+    assert.equal(await restarted.me(), null);
+    assert.equal(sent.filter((s) => s.url === `${ISSUER}/extension/v1/me`).length, afterSecond, 'still cooling down at 4m - 1s');
+
+    // A fresh sign-in clears backoff immediately and restores /me.
+    server[`${ISSUER}/extension/v1/me`] = () => json(200, { email: 'mira@example.com', name: 'Mira', pro: true });
+    assert.equal((await restarted.signIn()).ok, true);
+    const me = await restarted.me();
+    assert.equal(me?.email, 'mira@example.com');
+    assert.ok(ME_BACKOFF_FIRST_MS >= 60_000 && ME_BACKOFF_MAX_MS <= 60 * 60_000, 'backoff bounds stay in minutes');
+  });
+
+  it('stops calling /me after a revoked grant signs out locally until the person signs in again', async () => {
+    const { session, sent, live, server } = harness({ grant: kept(), gated: false });
+    live.clear();
+    server[`${ISSUER}/extension/v1/me`] = () => json(401, {}, { 'retry-after': '300' });
+    assert.equal(await session.me(), null);
+    assert.equal(await session.signedIn(), false, 'invalid_grant signed out locally');
+    const before = sent.length;
+    assert.equal(await session.me(), null);
+    assert.equal(await session.me(), null);
+    assert.equal(sent.length, before, 'zero network calls while signed out');
+  });
 
   // A server that never says whether it offers sign-in reads as not known once the deadline passes, so the panel leaves
   // loading for Scan rather than waiting on it, and asks again.
@@ -576,13 +634,11 @@ describe('account worker', () => {
   const local = {};
   const area = (kept) => ({ async get(key) { return { [key]: kept[key] }; }, async set(values) { Object.assign(kept, values); }, async remove(key) { delete kept[key]; } });
   const none = { addListener() {} };
-  /** The alarms kept, the notices shown, and the worker's alarm and notice-button listeners. */
+  /** The alarms kept, and the worker's alarm listeners. No `notifications`: the worker raises none. */
   const alarms = new Map();
-  const notices = [];
-  const heard = { alarm: [], button: [] };
+  const heard = { alarm: [] };
   globalThis.chrome = {
     alarms: { onAlarm: { addListener: (listener) => heard.alarm.push(listener) }, async get(name) { return alarms.get(name); }, async create(name, info) { alarms.set(name, info); }, async clear(name) { alarms.delete(name); } },
-    notifications: { onButtonClicked: { addListener: (listener) => heard.button.push(listener) }, onClicked: none, async create(id, options) { notices.push({ id, ...options }); }, async clear() {} },
     runtime: {
       id: 'ext', getURL: (file) => `chrome-extension://ext/${file}`, getManifest: () => ({ action: { default_popup: 'popup/popup.html' } }), onMessage: { addListener: (listener) => listeners.push(listener) }, onConnect: none,
       async sendMessage() {},
@@ -595,13 +651,16 @@ describe('account worker', () => {
     sidePanel: { async open(where) { panels.push(where); }, async setPanelBehavior({ openPanelOnActionClick }) { toolbar.push({ openPanelOnActionClick }); }, async setOptions(options) { offered.push(options); } },
     identity: { getRedirectURL: (path) => `https://ext.chromiumapp.org/${path}`, async launchWebAuthFlow() { return ''; } },
   };
-  // The worker's start asks the server whether sign-in is on offer: told no here, before any test, so its start never
-  // checks in on a later test's server (nor reaches a real one).
-  let probed;
-  const started = new Promise((resolve) => { probed = resolve; });
-  globalThis.fetch = async (url) => { if (String(url).endsWith('/me?probe=1')) probed(); return json(404, {}); };
-  const loaded = import('../extension/account/worker.js').then(() => started);
+  // A signed-out worker cold start must make zero network requests (MV3 wakes workers on every tab/navigation event).
+  const startupFetches = [];
+  globalThis.fetch = async (url) => { startupFetches.push(String(url)); return json(404, {}); };
+  const loaded = import('../extension/account/worker.js').then(() => settle()).then(() => settle());
   const ask = (message, sender) => new Promise((resolve) => { for (const listener of listeners) listener(message, sender, resolve); });
+
+  it('makes zero network calls when a signed-out worker starts', async () => {
+    await loaded;
+    assert.deepEqual(startupFetches, [], 'signed-out worker cold start must never hit /me or metadata');
+  });
 
   const fromPanel = { id: 'ext', url: 'chrome-extension://ext/walks/panel/panel.html' };
   // The popup and the side panel may ask; a page or another extension may not.
@@ -659,48 +718,32 @@ describe('account worker', () => {
       return json(404, {});
     };
   };
-  it('checks in on the alarm, shows each journey an agent asked for once, opens only our outing page on Start, and tells the server Not now until it hears', async () => {
+  it('checks in on the alarm with no notification, and leaves a journey Chrome can’t ask about to its page', async () => {
     await loaded;
-    const page = 'https://app.impeccable.style/app/acme/outings/o7';
+    // One with no site of its own to ask about, and one whose page isn't ours.
     const journeys = [
-      { id: 'o7', page, persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.', at: '2026-11-14T10:00:00Z' },
-      { id: 'o8', page: 'https://evil.example.com/app/acme/outings/o8', persona: 'Eve', site: 'evil.example.com', task: 'Sign up.', at: '2026-11-14T10:00:00Z' },
+      { id: 'o7', page: 'https://app.impeccable.style/app/acme/outings/o7', persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.', at: '2026-11-14T10:00:00Z' },
+      { id: 'o8', page: 'https://evil.example.com/app/acme/outings/o8', persona: 'Eve', site: 'evil.example.com', task: 'Sign up.', url: 'https://evil.example.com/', at: '2026-11-14T10:00:00Z' },
     ];
     const asked = [];
-    let down = false;
     globalThis.fetch = async (url, init = {}) => {
       if (url === `${ISSUER}/.well-known/oauth-authorization-server`) return json(200, META);
       if (url === META.token_endpoint) return json(200, { token_type: 'Bearer', access_token: 'access-in', refresh_token: 'refresh-walk', expires_in: 900 });
       if (url.startsWith(`${ISSUER}/extension/v1/me`)) return json(init.headers?.authorization ? 200 : 401, { email: 'mira@example.com', pro: true });
-      if (url.startsWith(`${ISSUER}/extension/v1/waiting`)) { asked.push([url.slice(ISSUER.length), init.method ?? 'GET', init.headers.authorization]); return init.method ? json(down ? 503 : 204, null) : json(200, { journeys }); }
+      if (url.startsWith(`${ISSUER}/extension/v1/waiting`)) { asked.push([url.slice(ISSUER.length), init.method ?? 'GET', init.headers.authorization]); return init.method ? json(204, null) : json(200, { journeys }); }
       return json(404, {});
     };
+    const tabsBefore = opened.length;
     // Signed in with Pro: the alarm is kept, every half minute.
     await ask({ account: 'status' }, fromPopup);
     assert.deepEqual(alarms.get('check-in'), { periodInMinutes: 0.5 });
     const tick = () => Promise.all(heard.alarm.map((listener) => listener({ name: 'check-in' }))).then(settle);
     await tick();
     await tick();
-    // A build where the person's agent may act asks with `auto`: it starts journeys on sites they always allow (REN-3189).
     const GET = ['/extension/v1/waiting?auto=1&grants=1&q=1', 'GET', 'Bearer access-in'];
-    const no = (id) => [`/extension/v1/waiting/${id}/decline`, 'POST', 'Bearer access-in'];
-    // Twice asked, one notice: never the page that isn't ours, which the server is told No for, so no agent waits on it.
-    assert.deepEqual(asked, [GET, no('o8'), GET]);
-    assert.deepEqual(notices.map(({ id, buttons }) => [id, buttons.length]), [['journey:o7', 2]]);
-    assert.match(notices[0].message, /Dana.*shop\.example\.com.*Buy a mug\./);
-    const press = (id, button) => Promise.all(heard.button.map((listener) => listener(id, button))).then(settle);
-    await press('journey:o8', 0);
-    await press('journey:o7', 0);
-    assert.deepEqual(opened.slice(-1), [{ url: page, active: true }]);
-    assert.equal(opened.filter((tab) => tab.url.includes('evil')).length, 0);
-    // A Not now the server doesn't hear is told again at the next check-in, and only until it hears.
-    down = true;
-    await press('journey:o7', 1);
-    down = false;
-    await tick();
-    await tick();
-    assert.deepEqual(asked.slice(3), [no('o7'), GET, no('o7'), GET]);
-    assert.equal(notices.length, 1);
+    // Nothing raised, opened or called off: Start on its page (or the server's own wait) is theirs.
+    assert.deepEqual(asked, [GET, GET]);
+    assert.equal(opened.length, tabsBefore, 'no page opened');
   });
 
   // Before any walk (a walk under way keeps the icon on its panel too). Chrome offers no side panel to an account without Pro.
@@ -1157,37 +1200,38 @@ describe('account worker', () => {
 
 // The welcome page's script (manifest.json), on a stub page: the mark the page reads, and its button.
 describe('agent check-in', () => {
-  // A worker Chrome ended and started again: the same session storage and alarms, a new check-in.
-  it('never shows a journey twice across a worker started again, and shows a server its own journeys alone', async () => {
+  // A worker Chrome ended and started again: the same session storage and alarms, a new check-in. No `notifications`
+  // in this Chrome: the check-in needs none.
+  it('never takes a journey twice across a worker started again, and takes a server its own journeys alone', async () => {
     const { checkIns } = await import('../extension/account/waiting.js');
     const kept = {};
     const made = [];
-    const notices = [];
-    const cleared = [];
+    const starts = [];
     const alarms = new Map();
     const chrome = {
-      runtime: { getURL: (file) => `chrome-extension://ext/${file}` },
       storage: { session: { async get(key) { return { [key]: kept[key] }; }, async set(values) { Object.assign(kept, values); }, async remove(key) { delete kept[key]; } } },
       alarms: { async get(name) { return alarms.get(name); }, async create(name, info) { made.push(name); alarms.set(name, info); }, async clear(name) { alarms.delete(name); } },
-      notifications: { async create(id) { notices.push(id); }, async getAll() { return { 'journey:o7': true, other: true }; }, async clear(id) { cleared.push(id); } },
     };
-    const session = { async waiting() { return [{ id: 'o7', page: 'https://app.impeccable.style/app/acme/outings/o7', persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.' }]; } };
+    // A server lists a journey until it has started; each server its own.
+    const startedOn = new Set();
+    const session = { async waiting() { return startedOn.has(server) ? [] : [{ id: 'o7', page: 'https://app.impeccable.style/app/acme/outings/o7', persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.', url: 'https://shop.example.com/' }]; } };
+    const auto = { sites: async () => ['https://shop.example.com'], start: async (journey) => { starts.push(journey.id); startedOn.add(server); return { ok: true }; }, withdraw() {} };
     let server = 'https://api.impeccable.style';
-    const worker = () => checkIns({ session, chrome, issuer: () => server });
+    const worker = () => checkIns({ session, chrome, issuer: () => server, auto });
     for (let start = 0; start < 2; start++) {
       const again = worker();
       await again.keep(true);
       await Promise.all([again.checkIn(), again.checkIn({ start: true })]);
     }
-    assert.deepEqual(notices, ['journey:o7']);
+    assert.deepEqual(starts, ['o7']);
     assert.deepEqual(made, ['check-in']);
-    // Another server, then signed out: each starts from nothing, and only our notices are cleared.
+    // Another server, then signed out: each starts from nothing.
     server = 'http://api.localhost:8787';
     await worker().checkIn();
     await worker().forget();
+    startedOn.clear();
     await worker().checkIn();
-    assert.deepEqual(notices, ['journey:o7', 'journey:o7', 'journey:o7']);
-    assert.deepEqual(cleared, ['journey:o7']);
+    assert.deepEqual(starts, ['o7', 'o7', 'o7']);
     // The server out of reach leaves the alarm; signed out or no Pro drops it.
     await worker().keep(null);
     assert.equal(alarms.size, 1);
@@ -1195,17 +1239,15 @@ describe('agent check-in', () => {
     assert.equal(alarms.size, 0);
   });
 
-  // Catches server A's journeys shown, kept as B's and declined to B after a switch mid-check-in.
+  // Catches server A's journeys started, kept as B's and called off to B after a switch mid-check-in.
   for (const [label, after] of [['the person switches server', 'http://api.localhost:8787'], ['the person signs out', null]]) {
-    it(`shows and keeps nothing from a check-in still under way when ${label}`, async () => {
+    it(`starts and keeps nothing from a check-in still under way when ${label}`, async () => {
       const { checkIns } = await import('../extension/account/waiting.js');
       const kept = {};
-      const notices = [];
+      const starts = [];
       const declined = [];
       const chrome = {
-        runtime: { getURL: (file) => `chrome-extension://ext/${file}` },
         storage: { session: { async get(key) { return { [key]: kept[key] }; }, async set(values) { Object.assign(kept, values); }, async remove(key) { delete kept[key]; } } },
-        notifications: { async create(id) { notices.push(id); }, async getAll() { return {}; }, async clear() {} },
       };
       let answer;
       const session = {
@@ -1213,14 +1255,15 @@ describe('agent check-in', () => {
         async decline(id) { declined.push(id); return { ok: true }; },
       };
       let server = 'https://api.impeccable.style';
-      const agent = checkIns({ session, chrome, issuer: () => server });
+      const auto = { sites: async () => ['https://shop.example.com'], start: async (journey) => { starts.push(journey.id); return { ok: true }; }, withdraw() {} };
+      const agent = checkIns({ session, chrome, issuer: () => server, auto });
       const checking = agent.checkIn();
       await new Promise((resolve) => setImmediate(resolve));
       await agent.forget();
       if (after) server = after;
-      answer([{ id: 'o7', page: 'https://app.impeccable.style/app/acme/outings/o7', persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.' }]);
+      answer([{ id: 'o7', page: 'https://app.impeccable.style/app/acme/outings/o7', persona: 'Dana', site: 'shop.example.com', task: 'Buy a mug.', url: 'https://shop.example.com/' }]);
       await checking;
-      assert.deepEqual([notices, declined, kept.agentJourneys], [[], [], undefined]);
+      assert.deepEqual([starts, declined, kept.agentJourneys], [[], [], undefined]);
     });
   }
 });
@@ -1247,9 +1290,7 @@ describe('agent journeys that start on their own', async () => {
   const { checkIns } = await import('../extension/account/waiting.js');
   const ID = '01a25300-0000-7000-8000-000000000001';
   const journey = (url) => ({ id: ID, page: `https://app.impeccable.style/app/acme/outings/${ID}`, persona: 'Maya', site: new URL(url).host, task: 'Book a table', url });
-  function harness({ url = 'http://localhost:3000/book', sites = [], auto = true, notify = true, start = { ok: true }, issuer = () => 'https://api.impeccable.style', allowing = async () => {}, clearing = async () => {}, listing = async () => {} } = {}) {
-    const notices = [];
-    const cleared = [];
+  function harness({ url = 'http://localhost:3000/book', sites = [], auto = true, start = { ok: true }, issuer = () => 'https://api.impeccable.style', allowing = async () => {} } = {}) {
     const tabs = [];
     const starts = [];
     // The site each start allowed for itself alone (a once grant), or null.
@@ -1263,8 +1304,8 @@ describe('agent journeys that start on their own', async () => {
     const kept = {};
     const allowed = [...sites];
     const listed = [journey(url)];
+    // No `notifications`: nothing here raises one.
     const chrome = {
-      notifications: { create: async (id, opts) => { if (!notify) throw new Error('notices off'); notices.push({ id, ...opts }); return id; }, clear: async (id) => { cleared.push(id); await clearing(); return true; }, getAll: async () => { await listing(); return {}; } },
       storage: { session: { get: async (key) => ({ [key]: kept[key] }), set: async (values) => { Object.assign(kept, values); }, remove: async (key) => { delete kept[key]; } } },
       runtime: { getURL: (file) => file },
       tabs: { create: async (opts) => { tabs.push(opts); } },
@@ -1282,39 +1323,28 @@ describe('agent journeys that start on their own', async () => {
         ask: (origin) => new Promise((answer) => { panel.push({ origin, answer }); }), withdraw: () => { h.withdrawn += 1; for (const asked of panel) asked.answer('void'); },
       } : null,
     });
-    return Object.assign(h, { agent, notices, cleared, tabs, starts, onces, asks, declines, allowed, waitedWith, panel, listed });
+    return Object.assign(h, { agent, tabs, starts, onces, asks, declines, allowed, waitedWith, panel, listed });
   }
   const turns = async () => { for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve)); };
 
-  it('starts one on a site they always allow with no notice, and tells the server this build can', async () => {
+  it('starts one unasked on a site they always allow, and tells the server this build can', async () => {
     const h = harness({ sites: ['http://localhost:3000'] });
     await h.agent.checkIn();
-    assert.deepEqual([h.starts, h.notices.length, h.waitedWith[0]], [[[ID, 'function']], 0, { auto: true }]);
+    assert.deepEqual([h.starts, h.panel.length, h.waitedWith[0]], [[[ID, 'function']], 0, { auto: true }]);
   });
 
-  it('asks once on a site not allowed yet: the press allows it and starts it, with no page', async () => {
+  // A journey with no grant, on a site not always allowed yet: the side panel asks, once, and the server is told so.
+  it('asks in the side panel on a site not allowed yet: Always allow there allows the site and starts it with no page, and the next one there starts unasked', async () => {
     const h = harness();
     await h.agent.checkIn();
-    assert.deepEqual([h.starts, h.notices.map((n) => n.buttons.map((b) => b.title)), h.asks], [[], [['Always allow localhost:3000 and start', 'Not now']], [[ID, 'localhost:3000']]]);
-    // What the press also does is said: the site joins the list the person's own agent uses (the floor read).
-    assert.equal(h.notices[0].contextMessage, 'localhost:3000 joins the sites your agent may always use. Remove it in Options.');
-    await h.agent.pressed(`journey:${ID}`, 0);
-    // The side panel's question about it gives way to the press.
-    assert.deepEqual([h.allowed, h.starts, h.tabs, h.withdrawn], [['http://localhost:3000'], [[ID, 'function']], [], 1]);
-  });
-
-  // Notices hidden or off: the side panel asks with its own site question, and Always allow there is the notice's press.
-  it('asks in the side panel too: Always allow there allows the site and starts it with no page, and the next one there starts unasked', async () => {
-    const h = harness();
-    await h.agent.checkIn();
-    assert.deepEqual(h.panel.map((p) => p.origin), ['http://localhost:3000']);
+    assert.deepEqual([h.panel.map((p) => p.origin), h.asks, h.starts], [['http://localhost:3000'], [[ID, 'localhost:3000']], []]);
     h.panel[0].answer('always');
     await turns();
-    assert.deepEqual([h.allowed, h.starts, h.tabs, h.cleared], [['http://localhost:3000'], [[ID, 'function']], [], [`journey:${ID}`]]);
+    assert.deepEqual([h.allowed, h.starts, h.tabs], [['http://localhost:3000'], [[ID, 'function']], []]);
     const NEXT = '01a25300-0000-7000-8000-000000000002';
     h.listed.splice(0, 1, { ...journey('http://localhost:3000/menu'), id: NEXT });
     await h.agent.checkIn();
-    assert.deepEqual([h.starts.map(([id]) => id), h.panel.length, h.notices.length], [[ID, NEXT], 1, 1]);
+    assert.deepEqual([h.starts.map(([id]) => id), h.panel.length], [[ID, NEXT], 1]);
   });
 
   // Allowed since it was shown (Always allow on the agent's own question, say): it starts at the next check-in.
@@ -1324,22 +1354,30 @@ describe('agent journeys that start on their own', async () => {
     h.allowed.push('http://localhost:3000');
     await h.agent.checkIn();
     await h.agent.checkIn();
-    assert.deepEqual([h.starts, h.cleared], [[[ID, 'function']], [`journey:${ID}`]]);
+    assert.deepEqual(h.starts, [[ID, 'function']]);
     const declined = harness();
     await declined.agent.checkIn();
-    await declined.agent.pressed(`journey:${ID}`, 1);
+    declined.panel[0].answer('no');
+    await turns();
     declined.allowed.push('http://localhost:3000');
     await declined.agent.checkIn();
     assert.deepEqual(declined.starts, []);
   });
 
-  // A notice Chrome refused calls the journey off: the side panel never offers one the server has already let go.
-  it('never asks in the side panel about a journey it called off because its notice failed', async () => {
-    const h = harness({ notify: false });
-    await h.agent.checkIn();
-    await h.agent.checkIn();
-    assert.deepEqual([h.declines, h.panel.length], [[ID], 0]);
-  });
+  // Nothing in the side panel could answer for it: left to Start on its page, never called off or asked about here.
+  for (const [label, arrange] of [
+    ['no site of its own', (h) => { delete h.listed[0].url; }],
+    ['our own app as its site', (h) => { h.listed[0].url = 'https://app.impeccable.style/app/acme'; }],
+    ['a page that is not one of our outing pages', (h) => { h.listed[0].page = 'https://evil.example.com/app/acme/outings/x'; }],
+  ]) {
+    it(`leaves a journey the side panel can't ask about to its page (${label})`, async () => {
+      const h = harness();
+      arrange(h);
+      await h.agent.checkIn();
+      await h.agent.checkIn();
+      assert.deepEqual([h.declines, h.panel.length, h.starts, h.tabs], [[], 0, [], []]);
+    });
+  }
 
   for (const [answer, outcome] of [
     ['once', { tabs: [journey('http://localhost:3000/').page], declines: [], askedAgain: false }],
@@ -1357,48 +1395,21 @@ describe('agent journeys that start on their own', async () => {
     });
   }
 
-  // A sign-out or a server switch while the press is still allowing the site: the journey doesn't start (cross-model read).
-  for (const [label, during] of [['a sign-out', (h) => h.agent.forget()], ['a switch of server', (h, set) => set('https://api.impeccable-staging.style')]]) {
-    it(`starts nothing when ${label} comes while the press is allowing the site`, async () => {
+  // A sign-out or a server switch while the side panel's Always allow is still allowing the site: the journey doesn't start.
+  for (const [label, during] of [['a sign-out', (h) => h.agent.forget()], ['a switch of server', (h, set) => set('https://api.example-other.style')]]) {
+    it(`starts nothing when ${label} comes while Always allow is allowing the site`, async () => {
       let server = 'https://api.impeccable.style';
       let go;
       const h = harness({ issuer: () => server, allowing: () => new Promise((resolve) => { go = resolve; }) });
       await h.agent.checkIn();
-      const pressing = h.agent.pressed(`journey:${ID}`, 0);
+      h.panel[0].answer('always');
       for (let turn = 0; turn < 20 && !go; turn++) await new Promise((resolve) => setImmediate(resolve));
       await during(h, (next) => { server = next; });
       go();
-      await pressing;
+      await turns();
       assert.deepEqual(h.starts, []);
     });
   }
-
-  // Earlier still: a sign-out or switch while the press is clearing its notice. Nothing is allowed, started or opened for a
-  // press made under the sign-in that's gone (cross-model read).
-  for (const [label, during] of [['a sign-out', (h) => h.agent.forget()], ['a switch of server', (h, set) => set('https://api.impeccable-staging.style')]]) {
-    it(`does nothing for a press when ${label} comes while its notice is clearing`, async () => {
-      let server = 'https://api.impeccable.style';
-      let go = null;
-      let gated = false;
-      const h = harness({ issuer: () => server, clearing: () => (gated ? Promise.resolve() : (gated = true, new Promise((resolve) => { go = resolve; }))) });
-      await h.agent.checkIn();
-      const pressing = h.agent.pressed(`journey:${ID}`, 0);
-      for (let turn = 0; turn < 20 && !go; turn++) await new Promise((resolve) => setImmediate(resolve));
-      const meanwhile = during(h, (next) => { server = next; });
-      go();
-      await Promise.all([pressing, meanwhile]);
-      assert.deepEqual([h.allowed, h.starts, h.tabs], [[], [], []]);
-    });
-  }
-
-  // Codex's read: a look is never a grant. Clicking the notice itself opens the journey's page and allows nothing.
-  // Our own app never joins the sites the person always allows, though a journey names it (cross-model read).
-  it('never always-allows our own app from a notice', async () => {
-    const h = harness({ url: 'https://app.impeccable.style/app/acme' });
-    await h.agent.checkIn();
-    await h.agent.pressed(`journey:${ID}`, 0);
-    assert.deepEqual([h.allowed, h.starts], [[], []]);
-  });
 
   // A check-in an alarm starts while a sign-out is still under way starts nothing (cross-model read).
   it('starts nothing from a check-in while a sign-out is still under way', async () => {
@@ -1407,46 +1418,27 @@ describe('agent journeys that start on their own', async () => {
     const forgetting = h.agent.forget(new Promise((done) => { finish = done; }));
     await forgetting;
     await h.agent.checkIn();
-    assert.deepEqual([h.starts, h.notices.length], [[], 0]);
+    assert.deepEqual([h.starts, h.panel.length], [[], 0]);
     finish();
     await new Promise((resolve) => setImmediate(resolve));
     await h.agent.checkIn();
     assert.equal(h.starts.length, 1, 'once it has finished, check-ins go on');
   });
 
-  // A press while a sign-out is clearing the notices: nothing starts under the sign-in that's going (cross-model read).
-  it('does nothing for a press while a sign-out is clearing its notices', async () => {
-    let go = null;
-    const h = harness({ listing: () => new Promise((resolve) => { go = resolve; }) });
-    await h.agent.checkIn();
-    const forgetting = h.agent.forget();
-    for (let turn = 0; turn < 20 && !go; turn++) await new Promise((resolve) => setImmediate(resolve));
-    await h.agent.pressed(`journey:${ID}`, 0);
-    go();
-    await forgetting;
-    assert.deepEqual([h.allowed, h.starts, h.tabs], [[], [], []]);
-  });
-
-  it('opens the journey page when the notice itself is clicked, and allows no site', async () => {
-    const h = harness();
-    await h.agent.checkIn();
-    await h.agent.pressed(`journey:${ID}`);
-    assert.deepEqual([h.allowed, h.starts, h.tabs.map((t) => t.url)], [[], [], [journey('http://localhost:3000/book').page]]);
-  });
-
   it('calls off a journey it was handed but couldn’t walk, until the server hears', async () => {
     const h = harness({ sites: ['http://localhost:3000'], start: { ok: false, why: 'refused' } });
     await h.agent.checkIn();
-    assert.deepEqual([h.declines, h.notices.length], [[ID], 0]);
+    assert.deepEqual([h.declines, h.panel.length], [[ID], 0]);
   });
 
-  it('shows the notice when it couldn’t start one, and nothing when the journey is gone', async () => {
+  it('tries once more at the next check-in one it couldn’t start, asking nothing, and leaves one that is gone', async () => {
     const failed = harness({ sites: ['http://localhost:3000'], start: { ok: false, why: 'failed' } });
     await failed.agent.checkIn();
-    assert.equal(failed.notices.length, 1);
+    await failed.agent.checkIn();
+    assert.deepEqual([failed.starts.length, failed.panel.length, failed.declines, failed.asks], [2, 0, [], []]);
     const gone = harness({ sites: ['http://localhost:3000'], start: { ok: false, why: 'gone' } });
     await gone.agent.checkIn();
-    assert.equal(gone.notices.length, 0);
+    assert.deepEqual([gone.panel.length, gone.declines], [0, []]);
   });
 
   // Remote approvals: allowed where it was started (chat or the terminal), it starts with nothing asked in Chrome.
@@ -1457,13 +1449,13 @@ describe('agent journeys that start on their own', async () => {
     ['once this browser can’t take it: called off', { allow: 'once', origin: SITE }, { ok: false, why: 'refused' }, { allowed: [], onces: [SITE], declines: [ID] }],
     ['once the server didn’t answer: tried once more at once, then again at the next check-in', { allow: 'once', origin: SITE }, { ok: false, why: 'failed' }, { allowed: [], onces: [SITE, SITE, SITE, SITE], declines: [] }],
   ]) {
-    it(`starts a journey allowed where it was started with no notice, question or page (${label})`, async () => {
+    it(`starts a journey allowed where it was started with no question or page (${label})`, async () => {
       const h = harness({ start });
       h.listed.splice(0, 1, { ...journey('http://localhost:3000/book'), grant });
       await h.agent.checkIn();
       await h.agent.checkIn();
       assert.deepEqual({ allowed: h.allowed, onces: h.onces, declines: h.declines }, outcome);
-      assert.deepEqual([h.notices.length, h.panel.length, h.tabs], [0, 0, []]);
+      assert.deepEqual([h.panel.length, h.tabs], [0, []]);
     });
   }
 
@@ -1475,7 +1467,7 @@ describe('agent journeys that start on their own', async () => {
     ['always allowed in Chrome', async (h) => { h.allowed.push(SITE); h.busy = true; await h.agent.checkIn(); }],
     ['allowed where it was started too', async (h) => { h.allowed.push(SITE); h.listed[0].grant = { allow: 'once', origin: SITE }; h.busy = true; await h.agent.checkIn(); }],
     ['the first of two that came together walks', async (h) => { h.allowed.push(SITE); h.listed.unshift({ ...journey(`${SITE}/menu`), id: FIRST }); await h.agent.checkIn(); h.listed.shift(); h.busy = true; }],
-    ['Always allow pressed', async (h) => { await h.agent.checkIn(); h.busy = true; await h.agent.pressed(`journey:${ID}`, 0); }],
+    ['Always allow in the side panel', async (h) => { await h.agent.checkIn(); h.busy = true; h.panel[0].answer('always'); await turns(); }],
     ['allowed since it was shown', async (h) => { await h.agent.checkIn(); h.allowed.push(SITE); h.busy = true; }],
   ]) {
     it(`keeps a journey on an always-allowed site waiting while Chrome is busy, and starts it once Chrome is free (${label})`, async () => {
@@ -1493,43 +1485,43 @@ describe('agent journeys that start on their own', async () => {
     });
   }
 
-  // Four waiting, the fourth allowed where it was started: it starts, and the three before it are shown as ever.
-  it('starts a granted journey listed after three it has to show, and shows those three as before', async () => {
+  // Four waiting, the fourth allowed where it was started: it starts, and the three before it wait for the side panel.
+  it('starts a granted journey listed after three with no grant, and leaves those three to the side panel', async () => {
     const h = harness();
     const one = (n, grant) => ({ ...journey(`http://localhost:3000/${n}`), id: `01a25300-0000-7000-8000-00000000001${n}`, ...(grant ? { grant } : {}) });
     h.listed.splice(0, 1, one(1), one(2), one(3), one(4, { allow: 'once', origin: SITE }));
     await h.agent.checkIn();
-    assert.deepEqual([h.notices.map((n) => n.id), h.starts.map(([id]) => id), h.onces], [[1, 2, 3].map((n) => `journey:${one(n).id}`), [one(4).id], [SITE]]);
+    assert.deepEqual([h.asks.map(([id]) => id), h.starts.map(([id]) => id), h.onces, h.declines], [[1, 2, 3].map((n) => one(n).id), [one(4).id], [SITE], []]);
   });
 
-  it('acts on no grant for another site or for our own app: the notice asks as before', async () => {
-    for (const [url, origin] of [['http://localhost:3000/book', 'http://localhost:4000'], ['https://app.impeccable.style/app/acme', 'https://app.impeccable.style']]) {
+  it('acts on no grant for another site or for our own app: the side panel asks about the one, the other is left to its page', async () => {
+    for (const [url, origin, asked, declines] of [['http://localhost:3000/book', 'http://localhost:4000', 1, []], ['https://app.impeccable.style/app/acme', 'https://app.impeccable.style', 0, []]]) {
       const h = harness({ url });
       h.listed[0].grant = { allow: 'always', origin };
       await h.agent.checkIn();
-      assert.deepEqual([h.allowed, h.starts, h.notices.length], [[], [], 1]);
+      assert.deepEqual([h.allowed, h.starts, h.panel.length, h.declines], [[], [], asked, declines]);
     }
   });
 
-  it('starts one shown and asked about in Chrome once it is allowed where it was started: the notice and question go', async () => {
+  it('starts one asked about in the side panel once it is allowed where it was started: the question goes', async () => {
     const h = harness();
     await h.agent.checkIn();
-    assert.deepEqual([h.notices.length, h.panel.length], [1, 1]);
+    assert.equal(h.panel.length, 1);
     h.listed[0] = { ...h.listed[0], grant: { allow: 'once', origin: SITE } };
     await h.agent.checkIn();
     await h.agent.checkIn();
-    assert.deepEqual([h.onces, h.allowed, h.cleared, h.withdrawn], [[SITE], [], [`journey:${ID}`], 1]);
+    assert.deepEqual([h.onces, h.allowed, h.withdrawn], [[SITE], [], 1]);
     await turns();
     assert.deepEqual([h.starts.length, h.allowed], [1, []]);
   });
 
-  it('clears the notice and the question of a journey no longer listed (answered or stopped where it was started)', async () => {
+  it('takes away the side panel’s question about a journey no longer listed (answered or stopped where it was started)', async () => {
     const h = harness();
     await h.agent.checkIn();
     h.listed.splice(0);
     await h.agent.checkIn();
     await h.agent.checkIn();
-    assert.deepEqual([h.cleared, h.withdrawn, h.starts], [[`journey:${ID}`], 1, []]);
+    assert.deepEqual([h.withdrawn, h.starts], [1, []]);
   });
 
   // A Yes/No standing in Chrome, answered where the journey was started: only an answer given to that question (`q`)
@@ -1578,11 +1570,9 @@ describe('agent journeys that start on their own', async () => {
     });
   }
 
-  it('starts nothing on its own in a build that may not (the store build), and Start opens the journey page', async () => {
+  it('checks in not at all in a build that can neither start nor ask about one', async () => {
     const h = harness({ auto: false, sites: ['http://localhost:3000'] });
     await h.agent.checkIn();
-    assert.deepEqual([h.starts, h.notices.map((n) => n.buttons[0].title), h.waitedWith[0]], [[], ['Start'], { auto: false }]);
-    await h.agent.pressed(`journey:${ID}`, 0);
-    assert.deepEqual(h.tabs.map((t) => t.url), [journey('http://localhost:3000/').page]);
+    assert.deepEqual([h.starts, h.waitedWith, h.declines], [[], [], []]);
   });
 });
