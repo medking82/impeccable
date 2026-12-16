@@ -700,6 +700,7 @@ impl Session {
             && original.signed_in
             && self.state.issuer == original.issuer
             && self.state.login == original.login
+            && self.state.subject == original.subject
             && self.state.signed_out_at == original.signed_out_at
             && self.state.generation >= original.generation
             && self.secret.generation == self.state.generation
@@ -1032,16 +1033,26 @@ impl Session {
             &state.scopes,
         ) {
             Ok(tokens) => {
+                if let (Some(prev), Some(next)) = (state.subject.as_deref(), tokens.subject.as_deref()) {
+                    if prev != next {
+                        return Err(SessionError::Api(ApiError::Network(
+                            "the account service sent a different account subject on refresh".into(),
+                        )));
+                    }
+                }
                 // A renewal that drops `taste:read` takes the cached rules with
                 // it, under this lock and before the grant is saved: a crash in
                 // between costs a refetch, never rules nothing would refresh.
                 if !tokens.taste {
                     self.store.clear_taste(lock);
                 }
+                let had_subject = state.subject.is_some();
                 let generation = state.generation + 1;
+                let subject = state.subject.clone().or(tokens.subject);
                 let next_state = State {
                     taste: tokens.taste,
                     scopes: tokens.scopes.unwrap_or_else(|| state.scopes.clone()),
+                    subject,
                     generation,
                     ..state
                 };
@@ -1061,6 +1072,11 @@ impl Session {
                     Backend::Keychain if noninteractive => SessionError::CredentialStore(e),
                     _ => SessionError::Local(e),
                 })?;
+                if !had_subject {
+                    if let Some(sub) = next_state.subject.as_deref() {
+                        crate::uploads::clear_unless_same_subject(self.account(), None, Some(sub));
+                    }
+                }
                 self.state = next_state;
                 self.secret = next_secret;
                 Ok(())
@@ -1129,17 +1145,42 @@ impl Session {
         path: &str,
         by: std::time::Instant,
     ) -> Result<serde_json::Value, SessionError> {
+        self.get_by_with(path, by, &[])
+    }
+
+    /// [`Session::get_by`] with extra request headers. Refuses paths outside
+    /// the session's issuer origin before attaching a bearer token.
+    pub fn get_by_with(
+        &mut self,
+        path: &str,
+        by: std::time::Instant,
+        headers: &[(&str, &str)],
+    ) -> Result<serde_json::Value, SessionError> {
+        if !path.starts_with('/') || path.starts_with("//") || self.state.issuer != self.account().issuer {
+            return Err(SessionError::Local(
+                "refused a request outside the account service".into(),
+            ));
+        }
         let url = format!("{}{path}", self.account().issuer);
         let fresh = self.secret.access_expires_at > now() + SKEW_SECS;
         if !fresh {
             self.renew_by(by)?;
         }
         let read = |s: &Session, renewed: bool| {
+            if s.state.issuer != s.account().issuer {
+                return Err(ApiError::Network(
+                    "refused a request outside the account service".into(),
+                ));
+            }
             let token = Some(s.secret.access_token.as_str());
             if renewed {
-                Client::with_deadline(s.account(), left(by)).get_json(&url, token)
+                let rem = left(by);
+                if rem.is_zero() {
+                    return Err(ApiError::Network("the account service took too long to answer".into()));
+                }
+                Client::with_deadline(s.account(), rem).get_json_with(&url, token, headers)
             } else {
-                s.client.get_json(&url, token)
+                s.client.get_json_with(&url, token, headers)
             }
         };
         match read(self, !fresh) {
@@ -1253,6 +1294,7 @@ mod upload_refresh_tests {
             token_endpoint: format!("{}/oauth/token", account.issuer),
             revocation_endpoint: None,
             login: 1,
+            subject: None,
             signed_out_at: 0,
             file_until_signed: false,
             pending_file_cleanup: false,
@@ -1304,12 +1346,23 @@ pub(crate) fn renew_for_upload(
     budget: std::time::Duration,
     verb: &str,
 ) -> Option<Session> {
+    renew_for_upload_env(&io.env, account, started, budget, verb)
+}
+
+/// [`renew_for_upload`] for callers that hold only the process environment.
+pub(crate) fn renew_for_upload_env(
+    env: &std::collections::HashMap<String, String>,
+    account: &Account,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    verb: &str,
+) -> Option<Session> {
     use std::process::{Command, Stdio};
     let mut command = Command::new(std::env::current_exe().ok()?);
     command
         .arg(verb)
         .env_clear()
-        .envs(&io.env)
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1399,6 +1452,7 @@ mod review_regressions {
             token_endpoint: format!("{}/oauth/token", account.issuer),
             revocation_endpoint: None,
             login: 1,
+            subject: None,
             signed_out_at: 0,
             file_until_signed: false,
             pending_file_cleanup: false,
@@ -1730,6 +1784,7 @@ mod migration_tests {
             token_endpoint: "https://api.example.test/oauth/token".into(),
             revocation_endpoint: Some("https://api.example.test/oauth/revoke".into()),
             login: 1,
+            subject: None,
             signed_out_at: 0,
             file_until_signed,
             pending_file_cleanup: false,
