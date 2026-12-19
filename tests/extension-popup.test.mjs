@@ -23,7 +23,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 // popup.html says which scripts run.
 // `rules`: what detector/antipatterns.json holds (a fixture: the built file is git-ignored); left out, it fails to load.
 // `sync`: what chrome.storage.sync holds (the detector's settings); the test reads it back as `h.sync`.
-async function popup({ initial = state(), deferState = false, account, root = SOURCE, session, rules, sync = {} } = {}) {
+async function popup({ initial = state(), deferState = false, account, root = SOURCE, session, rules, sync = {}, search = '' } = {}) {
   const nodes = new Map();
   const element = (props = {}) => ({
     tagName: '', className: '', textContent: '', hidden: false, dataset: {}, attributes: {}, children: [], value: '', tabIndex: 0,
@@ -45,7 +45,7 @@ async function popup({ initial = state(), deferState = false, account, root = SO
   const event = name => ({ addListener(callback) { listeners[name] = callback; } });
   const writes = [];
   const messages = [];
-  h = { nodes, node, writes, messages, sync, tab: { id: 7, url: pageUrl, status: 'complete' }, rejectCopy: false };
+  h = { nodes, node, writes, messages, sync, tab: { id: 7, windowId: 1, url: pageUrl, status: 'complete' }, rejectCopy: false };
   const body = element();
   h.document = { getElementById: node, createElement: tag => element({ tagName: tag.toUpperCase() }), body, activeElement: null };
   const context = vm.createContext({
@@ -60,6 +60,7 @@ async function popup({ initial = state(), deferState = false, account, root = SO
       if (h.rejectCopy) throw new Error('Clipboard blocked');
       writes.push(text);
     } } },
+    location: { search },
     chrome: {
       tabs: { query: async () => {
         if (h.queryGate) await h.queryGate;
@@ -99,7 +100,8 @@ async function popup({ initial = state(), deferState = false, account, root = SO
   h.broadcast = message => listeners.message(message);
   // The tab as it was at the event comes with it.
   h.navigate = change => listeners.updated(h.tab?.id ?? 7, change, { ...h.tab, ...change });
-  h.activate = async tab => { h.tab = tab; listeners.activated({ tabId: tab.id, windowId: 1 }); await tick(); };
+  h.activate = async tab => { h.tab = { windowId: 1, ...tab }; listeners.activated({ tabId: tab.id, windowId: 1 }); await tick(); };
+  h.activateElsewhere = async () => { listeners.activated({ tabId: 99, windowId: 2 }); await tick(); };
   h.click = id => node(id).listeners.click();
   h.body = body;
   return h;
@@ -596,7 +598,9 @@ test('the side panel’s home asks what the persona should get done, shows an ex
   const h = await sidePanel({ view: STUBS.idle, status: signedIn, personas: [{ name: 'Milo', role: 'A gamer', about, slug: 'milo', mine: true, face: 'https://impeccable.reviews/m.jpg' }, { name: 'Maya', role: 'A 19-year-old student', slug: 'default:maya', default: true }] });
   assert.equal(h.body.dataset.screen, 'home');
   const text = (selector) => h.app.querySelector(selector)?.textContent;
-  assert.deepEqual([text('.goal-q em'), text('.example .bubble'), text('.who .label')], ['try to get done', 'Find a pair of wireless headphones and check its return policy.', 'Pick a persona'], 'the question’s marked words, the example task and the label');
+  assert.deepEqual([text('.goal-q em'), text('.example .bubble'), text('.who .label')], ['try', 'Find a pair of wireless headphones and check its return policy.', 'Pick a persona'], 'the question’s marked words, the example task and the label');
+  const { COPY } = await import('../extension/walks/panel/copy.js');
+  assert.deepEqual(COPY.home.goal('Dmitry'), ['What should Dmitry ', 'try', ' on your site?'], 'a name holding the marked word leaves the question whole, with only its own word marked');
   const line = () => h.app.querySelector('.who-about');
   const more = () => h.app.querySelector('[data-act="about-more"]');
   const folded = () => 'hidden' in h.app.querySelector('.cast-wrap').attributes;
@@ -917,7 +921,7 @@ for (const [label, marks, named] of [['said No at step 2', { 2: 'no', 3: 'no' },
 }
 
 // Catches (REN-2331): the delighted face on a walk whose persona didn't get through.
-for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confused', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/]]) {
+for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confident', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/]]) {
   test(`the side panel's ending shows ${mood} when the persona ${label}`, async () => {
     const { reduce } = await import('../extension/walks/view.js');
     const ended = [{ type: 'opened', name: 'Mira', tab: 7 }, { type: 'finish', outcome }].reduce(reduce, STUBS.waiting);
@@ -1266,13 +1270,48 @@ const openAlign = async (check, options = {}) => {
 };
 
 // Catches it checking the tab just left: pressed while a tab switch is still being looked up (Greptile, #1709).
-test('Align check checks the tab in front at the press, even before the panel has caught up with a switch', async () => {
+test('Align check checks its panel’s own tab alone, even with another in front before the panel has heard', async () => {
   const h = await sidePanel({ view: STUBS['signed-out'], status: OUT, check: CHECKED });
   assert.deepEqual(checks(h), [], 'nothing is checked before the press');
   h.moveFront(2, 'https://other.example/');
   await h.press('out-align');
   await settled();
-  assert.deepEqual(h.sent.filter((m) => m.action === 'check'), [{ action: 'check', tabId: 2, design: false }]);
+  assert.deepEqual(checks(h), [], 'not the other tab');
+  await h.switchTo(2, 'https://other.example/');
+  await settled();
+  assert.deepEqual(checks(h), []);
+  await h.switchTo(1, 'https://tidy.example/');
+  await settled();
+  assert.deepEqual(h.sent.filter((m) => m.action === 'check'), [{ action: 'check', tabId: 1, design: false }], 'its own tab, back in front');
+});
+
+// The side panel is its tab's alone (background toolbar.js): another tab in front hides it, and nothing a check drew stays.
+test('another tab in front takes each check off the page and draws on no other; back on its tab, it is on again as it was', async () => {
+  const tabs = (h, action) => h.sent.filter((m) => m.action === action).map((m) => m.tabId);
+  const align = await openAlign(CHECKED);
+  await align.switchTo(2, 'https://other.example/');
+  await settled();
+  assert.deepEqual([checks(align), align.sent.filter((m) => m.action === 'align-clear').at(-1)?.tabId], [[1], 1]);
+  await align.switchTo(1, 'https://tidy.example/');
+  await settled();
+  assert.deepEqual([checks(align), align.state()], [[1, 1], 'clean']);
+
+  const focused = await sidePanel({ view: STUBS['signed-out'], status: OUT, focusCheck: { ok: true, tones: [70, 160] } });
+  await focused.press('out-notan');
+  await focused.switchTo(2, 'https://other.example/');
+  await settled();
+  assert.deepEqual([focused.ports.map((port) => [port.id, port.held]), tabs(focused, 'focus')], [[[1, false]], [1]]);
+  await focused.switchTo(1, 'https://tidy.example/');
+  await settled();
+  assert.deepEqual([focused.ports.map((port) => [port.id, port.held]), tabs(focused, 'focus'), focused.ports[1].looks.at(-1).view], [[[1, false], [1, true]], [1, 1], 'notan']);
+
+  const heated = await heatMap();
+  await heated.switchTo(2, 'https://other.example/');
+  await settled();
+  assert.deepEqual([heated.ports.map((port) => [port.id, port.held]), tabs(heated, 'heat-open')], [[[1, false]], [1]]);
+  await heated.switchTo(1, 'https://tidy.example/');
+  await settled();
+  assert.deepEqual([heated.ports.map((port) => [port.id, port.held]), heated.state()], [[[1, false], [1, true]], 'drawn']);
 });
 
 test('Align check says why it couldn’t check a page, and offers no Copy there', async () => {
@@ -1310,12 +1349,12 @@ test('Align check runs again on each visit, and its marks leave the page with it
 test('Align check that fails on a page still loading shows as at work and tries once more when it has loaded', async () => {
   const answers = [CHECKED, FAILED, CHECKED];
   const h = await openAlign(() => answers.shift());
-  await h.switchTo(2, 'https://other.example/', 'loading');
+  await h.navigate('https://tidy.example/next');
   await settled();
-  assert.deepEqual([h.state(), checks(h)], ['checking', [1, 2]]);
+  assert.deepEqual([h.state(), checks(h)], ['checking', [1, 1]]);
   await h.loaded();
   await settled();
-  assert.deepEqual([h.state(), checks(h)], ['clean', [1, 2, 2]]);
+  assert.deepEqual([h.state(), checks(h)], ['clean', [1, 1, 1]]);
 });
 
 test('Align check tries once a load, a reload too, not as the page moves its #fragment, and not once left', async () => {
@@ -1392,7 +1431,7 @@ test('Heat map is on as it opens; pointing slides a ring along the bar, and a cl
   const h = await heatMap();
   const [port] = h.ports;
   assert.deepEqual([h.ports.length, port.name, port.looks, h.state(), h.works(), h.sent.some((m) => m.action === 'views')], [1, 'impeccable-heat', [{ on: true }], 'drawn', 1, false]);
-  assert.deepEqual([asked(h), h.ring(), h.pin()], [['What matters most here?', 'Click it on your page to see how much it stands out.'], null, null]);
+  assert.deepEqual([asked(h), h.ring(), h.pin()], [['Click on your page.'], null, null]);
   await port.tell({ over: { t: 0.5, color: [1, 2, 3] } });
   assert.deepEqual([h.ring(), h.pin()], ['calc(13px + (100% - 26px) * 0.500)', null]);
   // The two cut-offs, from both sides.
@@ -1406,11 +1445,24 @@ test('Heat map is on as it opens; pointing slides a ring along the bar, and a cl
   await port.tell({ pick: strong(0.7) });
   assert.equal(asked(h).at(-1), 'Copied', 'the same thing at another score, as the page scrolls');
   await h.press('heat-clear');
-  assert.deepEqual([port.looks.at(-1), h.pin(), asked(h)[0]], [{ clear: true }, null, 'What matters most here?']);
+  assert.deepEqual([port.looks.at(-1), h.pin(), asked(h)[0]], [{ clear: true }, null, 'Click on your page.']);
   const how = h.app.querySelector('a.hm-how');
   assert.deepEqual([how.attributes.href, how.attributes.target], ['https://impeccable.style/heat-map', '_blank']);
   await h.press('out-back');
   assert.deepEqual([port.held, h.acts().includes('out-heat')], [false, true]);
+});
+
+test('Squint test, Notan test and Heat map each ask, with no title, and end on their own Did you know? card', async () => {
+  const { COPY } = await import('../extension/walks/panel/copy.js');
+  for (const [tool, why] of [['squint', COPY.focus.squint.why], ['notan', COPY.focus.notan.why], ['heat', COPY.heat.why]]) {
+    const h = await sidePanel({ view: STUBS['signed-out'], status: OUT, heat: { ok: true }, focusCheck: { ok: true, tones: [70, 160] } });
+    await h.press(`out-${tool}`);
+    const [card, ...more] = h.app.querySelectorAll('section.fc-know');
+    assert.deepEqual([more.length, card.children[0].textContent, card.querySelector('strong').textContent, card.querySelector('a').attributes.href, card.querySelector('p').textContent], [0, 'Did you know?', why.fact, why.link, why.ours], tool);
+    const order = h.app.querySelector('div.fc').children.map((node) => node.className);
+    assert.deepEqual(order.filter((name) => !/fc-goal|btn/.test(name)), ['fc-flow', 'fc-next', ...(tool === 'heat' ? ['hm-key'] : []), 'fc-know'], `${tool}: after the box, and Heat map’s bar`);
+    assert.equal(h.app.querySelectorAll('.out-hd').length, 0, `${tool}: the question is the heading`);
+  }
 });
 
 test('Show original page turns Heat map off without working out what is not seen, and back on where the page is now', async () => {
@@ -1442,7 +1494,7 @@ test('Heat map waits out Chrome’s limit on captures, says so when it can’t b
   assert.deepEqual([h.state(), h.ports.length], ['drawn', 2]);
 });
 
-test('Heat map goes to the next page, and to another tab in front, and starts on the first page it can read', async (t) => {
+test('Heat map goes to the next page, not to another tab in front, and starts on the first page it can read', async (t) => {
   const watching = [];
   globalThis.MutationObserver = class { constructor(callback) { watching.push(callback); } observe() {} };
   t.after(() => { delete globalThis.MutationObserver; });
@@ -1453,9 +1505,11 @@ test('Heat map goes to the next page, and to another tab in front, and starts on
   await h.ports[0].gone();
   assert.equal(h.state(), 'drawing');
   await h.loaded();
-  assert.deepEqual([h.state(), h.ports.length, asked(h)[0]], ['drawn', 2, 'What matters most here?']);
+  assert.deepEqual([h.state(), h.ports.length, asked(h)[0]], ['drawn', 2, 'Click on your page.']);
   await h.switchTo(2, 'https://other.example/');
-  assert.deepEqual([h.ports.map((port) => [port.id, port.held])], [[[1, false], [1, false], [2, true]]]);
+  assert.deepEqual([h.ports.map((port) => [port.id, port.held])], [[[1, false], [1, false]]], 'not on another tab');
+  await h.switchTo(1, 'https://tidy.example/next');
+  assert.deepEqual([h.ports.map((port) => [port.id, port.held])], [[[1, false], [1, false], [1, true]]]);
   await h.navigate('chrome://extensions/');
   await detector('blocked');
   assert.deepEqual([h.ports.at(-1).held, h.app.querySelectorAll('section[id="panel-scan"]').length], [false, 1]);
@@ -1464,6 +1518,39 @@ test('Heat map goes to the next page, and to another tab in front, and starts on
   await h.loaded();
   assert.deepEqual([h.ports.at(-1).held, h.state()], [true, 'drawn']);
 });
+
+test('a panel whose tab was left as it opened still belongs to it: back on that tab, its checks run there', async () => {
+  const h = await sidePanel({ view: STUBS['signed-out'], status: OUT, check: CHECKED, search: '?tab=1', tab: 2, url: 'https://other.example/' });
+  await h.switchTo(1, 'https://tidy.example/');
+  await h.press('out-align');
+  await settled();
+  assert.deepEqual(checks(h), [1]);
+});
+
+// The detector in the panel hears of the new tab by itself, before or after the panel does.
+for (const first of ['the detector', 'the panel']) {
+  test(`a look turned off stays off after a visit to a tab no extension can read, ${first} hearing of each switch first`, async (t) => {
+    const watching = [];
+    globalThis.MutationObserver = class { constructor(callback) { watching.push(callback); } observe() {} };
+    t.after(() => { delete globalThis.MutationObserver; });
+    for (const [tool, off] of [['notan', 'focus-off'], ['heat', 'heat-off']]) {
+      watching.length = 0;
+      const h = await sidePanel({ view: STUBS['signed-out'], status: OUT, focusCheck: { ok: true, tones: [70, 160] }, heat: { ok: true } });
+      const detector = async (state) => { h.scanBox.dataset.state = state; for (const callback of watching) callback(); await settled(); };
+      const go = async (id, url, state) => { if (first === 'the detector') await detector(state); await h.switchTo(id, url); await settled(); if (first === 'the panel') await detector(state); };
+      await h.press(`out-${tool}`);
+      await settled();
+      await h.press(off);
+      const last = () => { const look = h.ports.at(-1).looks.at(-1); return tool === 'heat' ? look.on : look.view; };
+      const isOff = last();
+      assert.ok(!isOff, `${tool} is off`);
+      await go(2, 'chrome://settings/', 'blocked');
+      assert.deepEqual([tool, h.ports.some((port) => port.held)], [tool, false]);
+      await go(1, 'https://tidy.example/', 'rest');
+      assert.deepEqual([tool, h.ports.at(-1).id, h.ports.at(-1).held, last()], [tool, 1, true, isOff]);
+    }
+  });
+}
 
 test('a page that changes its own address is checked once it has had time to draw, not as the page before', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 10_000 });
@@ -1483,7 +1570,7 @@ test('a page that changes its own address is checked once it has had time to dra
 });
 
 for (const found of [true, false]) {
-  test(`a check that failed ${found ? 'on one tab' : 'with no tab to be found'} is tried on the next one that comes to the front`, async () => {
+  test(`a check that failed ${found ? 'on its tab' : 'with no tab to be found'} is tried again when its tab comes back to the front`, async () => {
     const rows = { ok: true, rows: [], missed: [], url: 'https://tidy.example/' };
     const tools = { squint: ['focusCheck', 'focus', { ok: true, tones: [70, 160] }], heat: ['heat', 'heat-open', { ok: true }], align: ['check', 'check', rows] };
     for (const [tool, [answers, action, good]] of Object.entries(tools)) {
@@ -1500,9 +1587,13 @@ for (const found of [true, false]) {
       assert.deepEqual([tool, failed(), h.acts().includes(again)], [tool, true, true]);
       works = true;
       globalThis.chrome.tabs.query = query;
+      const tried = h.sent.filter((m) => m.action === action).length;
       await h.switchTo(2, 'https://other.example/');
       for (let n = 0; n < 5; n += 1) await tick();
-      assert.deepEqual([tool, failed(), h.sent.filter((m) => m.action === action).at(-1)?.tabId], [tool, false, 2]);
+      assert.equal(h.sent.filter((m) => m.action === action).length, tried, `${tool}: not on another tab`);
+      await h.switchTo(1, 'https://tidy.example/');
+      for (let n = 0; n < 5; n += 1) await tick();
+      assert.deepEqual([tool, failed(), h.sent.filter((m) => m.action === action).at(-1)?.tabId], [tool, false, 1]);
     }
   });
 }
@@ -2392,10 +2483,10 @@ const NOTHING = { findings: [], url: '', scanComplete: false, scanning: false, s
 const FOUND = [{ selector: '.a', findings: [{ type: 'x', name: 'X', category: 'quality', detail: 'd' }] }];
 const NEXT = 'https://example.test/next';
 /** The detector with Slop check open on it (`open`), on a clock the test moves with `wait`. */
-async function slopCheck(t, { initial = NOTHING, open = true } = {}) {
+async function slopCheck(t, { initial = NOTHING, open = true, search = '' } = {}) {
   t.mock.timers.reset();
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
-  const h = await popup({ initial });
+  const h = await popup({ initial, search });
   const box = h.node('panel-scan');
   h.state = () => box.dataset.state;
   h.scans = () => h.messages.filter((m) => m.action === 'scan').length;
@@ -2511,6 +2602,48 @@ test('Slop check scans only a tab that has no results, no scan under way, none t
     await h.wait(0);
     assert.deepEqual([id, h.state(), h.scans() - 1], [id, state, scans]);
   }
+});
+
+// The side panel is its tab's alone (walks/toolbar.js): another in front hides it, and it neither scans nor outlines that one.
+test('with another tab in front, Slop check’s outlines go and nothing is scanned; back on its tab, they and its findings are there', async (t) => {
+  let worker = NOTHING;
+  const h = await slopCheck(t, { search: '?tab=7', initial: () => worker });
+  h.finish();
+  worker = { ...NOTHING, findings: FOUND, url: pageUrl, scanComplete: true };
+  const own = h.tab;
+  const outlines = () => h.messages.filter((m) => m.action === 'outlines').map((m) => [m.tabId, m.visible]);
+  assert.deepEqual([h.scans(), outlines()], [1, [[7, true]]]);
+  await h.activateElsewhere();
+  assert.deepEqual([outlines().length, h.state()], [1, 'found'], 'a switch in another window is nothing to it');
+  for (const other of [{ id: 8, url: NEXT, status: 'complete' }, { id: 9, url: 'chrome://settings/', status: 'complete' }]) {
+    await h.activate(other);
+    h.to({ status: 'loading', url: `${other.url}?again` });
+    h.to({ status: 'complete' });
+    await h.wait(3000);
+    assert.notEqual(h.state(), 'blocked');
+  }
+  assert.deepEqual([h.scans(), outlines().slice(1)], [1, [[7, false], [7, false]]]);
+  await h.activate(own);
+  await h.wait(0);
+  assert.deepEqual([h.scans(), outlines().at(-1), h.state()], [1, [7, true], 'found']);
+  h.say('overlays-toggled-broadcast', { visible: false });
+  const said = outlines().length;
+  await h.activate({ id: 8, url: NEXT, status: 'complete' });
+  await h.activate(own);
+  assert.equal(outlines().length, said, 'hidden by hand, they stay hidden');
+});
+
+test('a page left before Slop check could scan it is scanned when its tab is back in front', async (t) => {
+  const h = await slopCheck(t, { search: '?tab=7' });
+  h.finish();
+  const own = h.tab;
+  h.to({ status: 'loading', url: NEXT });
+  await h.activate({ id: 8, url: 'https://other.example/', status: 'complete' });
+  await h.wait(3000);
+  assert.equal(h.scans(), 1);
+  await h.activate({ ...own, url: NEXT, status: 'complete' });
+  await h.wait(900);
+  assert.deepEqual([h.scans(), h.messages.filter((m) => m.action === 'scan').at(-1).tabId], [2, 7]);
 });
 
 test('Slop check left while a page loads or settles scans nothing, and a page is never scanned by itself outside it', async (t) => {

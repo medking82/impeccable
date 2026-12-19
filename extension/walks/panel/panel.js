@@ -4,7 +4,7 @@
 // nothing of it. Before a walk (the persona, the task, the plan) is the panel's own. Every word comes from copy.js.
 // No framework and no build: this folder loads as it is.
 //
-//   panel.html                      the live panel
+//   panel.html?tab=<id>             the live panel, of that tab (toolbar.js)
 //   panel.html?stub=<name>          a stand-in state (stub.js), for looking at each one
 import { COPY } from './copy.js';
 import { PICTURES, READING, playJourneys, showJourneys, POINT, PAIRS, ALIGN_BOX, ALIGN_PAIRS, HEAT_PAIR, HEAT_NONE, OUT, NO_JOURNEYS } from './tiles.js';
@@ -321,7 +321,7 @@ function reachable() {
   wasUnread = !wasUnread;
   const start = { check: runCheck, focus: openFocus, heat: openHeat }[toolsHome() ? outLens() : null];
   if (!start) return;
-  if (wasUnread) { leaveCheck(); leaveFocus(); leaveHeat(); }
+  if (wasUnread) park();
   render();
   if (!wasUnread) void start();
 }
@@ -372,9 +372,36 @@ async function settle(working) {
 }
 /** Another tab is in front than a check's own, or, for one that found none, than the one the panel had then (`seen`). */
 const elsewhere = ({ tab, seen }) => here !== undefined && (tab ?? seen) !== here;
+/**
+ * The tab this panel belongs to (walks/toolbar.js opens it on one tab alone, and names it in the address). Another tab in front hides the panel,
+ * so a check open in it goes off its page and draws on no other; with its tab back in front, it is on again.
+ */
+let ownTab = Number(params.get('tab')) || null;
+const aside = (id = here) => ownTab !== null && id !== ownTab;
+let wasAside = false;
+function turned() {
+  if (aside() === wasAside) return;
+  wasAside = !wasAside;
+  const start = { check: runCheck, focus: openFocus, heat: openHeat }[toolsHome() ? outLens() : null];
+  if (!start) return;
+  if (wasAside) park(); else void start();
+}
+/** What a check drew goes off the page until it is started again. Squint, Notan and Heat map each keep whether they were on. */
+function park() {
+  leaveCheck();
+  focusTurn += 1;
+  const looked = focus?.port;
+  if (focus) Object.assign(focus, { port: null, picks: {}, copied: null });
+  looked?.disconnect();
+  heatTurn += 1;
+  heatWork += 1;
+  const heated = heat?.port;
+  if (heat) heat = { ...heat, state: 'drawing', port: null, over: null, pick: null, copied: null };
+  heated?.disconnect();
+}
 
 async function runCheck() {
-  if (unread()) return;
+  if (unread() || aside()) return;
   const turn = ++checkTurn;
   alignCards?.letGo(true);
   if (checked?.tab != null) void Promise.resolve(chrome.runtime.sendMessage({ action: 'align-clear', tabId: checked.tab })).catch(() => undefined);
@@ -382,7 +409,7 @@ async function runCheck() {
   if (turn !== checkTurn) return;
   const loads = pageLoads;
   const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-  if (turn !== checkTurn) return;
+  if (turn !== checkTurn || aside(tab?.id)) return;
   if (tab?.id == null) { checked = { tab: null, seen: here, page: pageOf(hereUrl), state: 'failed' }; render(); return; }
   // `seen` and `page`: the panel's own idea of the tab and page in front, so a move is noticed by what the panel hears
   // (Chrome's front tab can be ahead of it at the press).
@@ -539,7 +566,7 @@ const pathOf = (url) => pageOf(url).replace(/\?[^#]*/, '');
 const focusLook = () => (pre.out === 'notan' ? 'notan' : 'squint');
 
 async function openFocus() {
-  if (unread()) return;
+  if (unread() || aside()) return;
   const turn = ++focusTurn;
   const loads = pageLoads;
   const was = focus;
@@ -548,7 +575,7 @@ async function openFocus() {
   drawFocus?.();
   if (was?.state === 'failed') render();
   const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-  if (turn !== focusTurn) return;
+  if (turn !== focusTurn || aside(tab?.id)) return;
   focus.tab = tab?.id ?? null;
   const answer = tab?.id == null ? null : await Promise.resolve(chrome.runtime.sendMessage({ action: 'focus', tabId: tab.id })).catch(() => null);
   if (turn !== focusTurn) return;
@@ -653,6 +680,30 @@ function pickBox(next, box, rest, name, onCopy, onClear) {
   };
 }
 
+/** Did you know?, under a check's box: its picture, the fact, who says it, and what it means for their page. */
+function knowCard(pair, { fact, by, link, role, ours }) {
+  const words = COPY.focus;
+  const picture = el('div', { class: 'fc-pict', 'aria-hidden': 'true' }, el('div', { class: 'fc-lab' }, el('b', { text: words.stands }), el('span', { text: words.lost })));
+  picture.insertAdjacentHTML?.('afterbegin', pair);
+  return el('section', { class: 'fc-know', 'aria-labelledby': 'fc-know' }, el('h2', { id: 'fc-know', text: words.know }),
+    el('div', { class: 'fc-why' }, picture, el('div', { class: 'fc-say' }, el('strong', { text: fact }),
+      el('span', { class: 'fc-by' }, el('a', { href: link, target: '_blank', rel: 'noreferrer', text: by }), role), el('p', { text: ours }))));
+}
+
+/**
+ * How a check that asks opens: its one question, a Yes that ends at "You're good." and a No, in gold, that runs down to
+ * what to select (panel.css draws the dotted lines and arrows).
+ */
+function askFlow({ question, marked: part, step, stepMarked }) {
+  const words = COPY.focus;
+  const marked = (tag, cls, text, em) => { const [before, after] = text.split(em); return el(tag, { class: cls }, before, el('em', { text: em }), after); };
+  return [marked('h1', 'fc-goal', question, part),
+    el('div', { class: 'fc-flow' }, el('i', { class: 'fc-down', 'aria-hidden': 'true' }),
+      el('p', { class: 'fc-yes' }, el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-tag', text: words.yes }), el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-good', text: words.good })),
+      el('span', { class: 'fc-tag fc-no', text: words.no })),
+    marked('h2', 'fc-goal fc-step', step, stepMarked)];
+}
+
 function focusBox() {
   // Another tab came to the front: the look goes there, or is tried there if it failed.
   if (focus && elsewhere(focus)) queueMicrotask(() => { if (focus && elsewhere(focus)) void openFocus(); });
@@ -662,21 +713,9 @@ function focusBox() {
   }
   const words = COPY.focus;
   const look = focusLook();
-  const marked = (tag, cls, text, part) => { const [before, after] = text.split(part); return el(tag, { class: cls }, before, el('em', { text: part }), after); };
-  const { question, marked: part, step, stepMarked } = words[look];
-  // Yes ends at "You're good."; No, in gold, runs down to what to do (panel.css draws the dotted lines and arrows).
-  const flow = el('div', { class: 'fc-flow' }, el('i', { class: 'fc-down', 'aria-hidden': 'true' }),
-    el('p', { class: 'fc-yes' }, el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-tag', text: words.yes }), el('i', { 'aria-hidden': 'true' }), el('span', { class: 'fc-good', text: words.good })),
-    el('span', { class: 'fc-tag fc-no', text: words.no }));
   const off = button('focus-off', '', 'sec', () => { focus.view = focus.view ? null : focus.last; paint(); });
-  const { fact, by, link, role, ours } = words[look].why;
-  const picture = el('div', { class: 'fc-pict', 'aria-hidden': 'true' }, el('div', { class: 'fc-lab' }, el('b', { text: words.stands }), el('span', { text: words.lost })));
-  picture.insertAdjacentHTML?.('afterbegin', PAIRS[look]);
-  const know = el('section', { class: 'fc-know', 'aria-labelledby': 'fc-know' }, el('h2', { id: 'fc-know', text: words.know }),
-    el('div', { class: 'fc-why' }, el('div', {}, picture, el('div', { class: 'fc-say' }, el('strong', { text: fact }),
-      el('span', { class: 'fc-by' }, el('a', { href: link, target: '_blank', rel: 'noreferrer', text: by }), role), el('p', { text: ours })))));
   const next = el('div', { class: 'fc-next', 'aria-live': 'polite' });
-  const box = el('div', { class: 'fc' }, marked('h1', 'fc-goal', question, part), flow, marked('h2', 'fc-goal fc-step', step, stepMarked), next, know, off);
+  const box = el('div', { class: 'fc asks' }, ...askFlow(words[look]), next, knowCard(PAIRS[look], words[look].why), off);
   const drawNext = pickBox(next, box, off, 'focus', copyPick, unpick);
   const draw = () => {
     const seen = focus ? focus.view : look;
@@ -705,7 +744,7 @@ let heatWork = 0;
 let drawHeat = null;
 
 async function openHeat() {
-  if (unread()) return;
+  if (unread() || aside()) return;
   const turn = ++heatTurn;
   const loads = pageLoads;
   const was = heat;
@@ -713,7 +752,7 @@ async function openHeat() {
   was?.port?.disconnect();
   render();
   const [tab] = await Promise.resolve(chrome.tabs.query({ active: true, currentWindow: true })).catch(() => []);
-  if (turn !== heatTurn) return;
+  if (turn !== heatTurn || aside(tab?.id)) return;
   heat.tab = tab?.id ?? null;
   const answer = tab?.id == null ? null : await Promise.resolve(chrome.runtime.sendMessage({ action: 'heat-open', tabId: tab.id })).catch(() => null);
   if (turn !== heatTurn) return;
@@ -806,18 +845,12 @@ function heatBox() {
     return gone;
   }
   if (heat?.state !== 'drawn') return el('div', { 'data-state': 'drawing' });
-  const [first, second, marked] = words.question;
   const ring = el('span', { class: 'hm-ring' });
   const pin = el('span', { class: 'hm-pin' });
   const how = el('a', { class: 'hm-how', href: words.page, target: '_blank', rel: 'noreferrer', 'aria-label': words.howSpoken, text: words.how });
   how.insertAdjacentHTML?.('beforeend', OUT);
   const key = el('div', { class: 'hm-key' }, el('div', { class: 'hm-bar', role: 'img', 'aria-label': words.bar }, ring, pin),
     el('div', { class: 'hm-ends' }, el('span', { text: words.from }), how, el('b', { text: words.to })));
-  const { fact, by, link, role } = words.why;
-  const picture = el('div', { class: 'fc-pict', 'aria-hidden': 'true' }, el('div', { class: 'fc-lab' }, el('b', { text: COPY.focus.stands }), el('span', { text: COPY.focus.lost })));
-  picture.insertAdjacentHTML?.('afterbegin', HEAT_PAIR);
-  const why = el('div', { class: 'fc-why' }, el('div', {}, picture, el('div', { class: 'fc-say' }, el('strong', { text: fact }),
-    el('span', { class: 'fc-by' }, el('a', { href: link, target: '_blank', rel: 'noreferrer', text: by }), role))));
   const next = el('div', { class: 'fc-next', 'aria-live': 'polite' });
   const off = button('heat-off', '', 'sec', () => {
     heat.on = !heat.on;
@@ -826,7 +859,7 @@ function heatBox() {
     if (heat.on && heat.stale) void workHeat();
     draw(true);
   });
-  const box = el('div', { class: 'fc hm', 'data-state': 'drawn' }, el('h2', { class: 'fc-goal' }, first, el('br'), second, el('em', { text: marked })), key, why, next, off);
+  const box = el('div', { class: 'fc asks hm', 'data-state': 'drawn' }, ...askFlow(words), next, key, knowCard(HEAT_PAIR, words.why), off);
   const drawNext = pickBox(next, box, off, 'heat', copyHeat, unheat);
   /** A mark at its place on the bar, inside the bar's round ends. One just shown starts there, without the slide. */
   const at = (mark, t) => {
@@ -842,7 +875,7 @@ function heatBox() {
     pin.classList.toggle('on', !!pick);
     if (on && over) at(ring, over.t);
     ring.classList.toggle('on', !!(on && over));
-    drawNext({ what: pick ? pick.selector : on, pick, says: pick && words.next(pick), copied, ask: words.ask, how: on ? words.click : words.off });
+    drawNext({ what: pick ? pick.selector : on, pick, says: pick && words.next(pick), copied, ask: COPY.focus.click, how: on ? null : words.off });
     off.textContent = on ? words.hide : words.show;
   };
   drawHeat = draw;
@@ -1269,7 +1302,7 @@ function home() {
   box.value = pre.task;
   const send = () => { hush(); pre.task = (box.value ?? pre.task).trim(); if (pre.task) void plan(); else box.focus(); };
   box.addEventListener('keydown', (event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); send(); } });
-  const [before, after] = COPY.home.goal(person.name).split(COPY.home.goalMarked);
+  const [before, marked, after] = COPY.home.goal(person.name);
   return [
     top(hereUrl, { tools: true, back: leaveJourneys, act: 'out-back' }),
     // What to do first: the question, and an example of a task as if typed. Then who does it: the picked persona's
@@ -1278,7 +1311,7 @@ function home() {
     el('div', { class: 'home-body' },
       el('div', { class: 'gap gap-top' }),
       el('div', { class: 'goal' },
-        el('h2', { class: 'goal-q' }, before, el('em', { text: COPY.home.goalMarked }), after),
+        el('h2', { class: 'goal-q' }, before, el('em', { text: marked }), after),
         el('div', { class: 'example' }, el('span', { class: 'label', text: COPY.home.example }), el('p', { class: 'bubble', text: COPY.home.exampleTask }))),
       el('div', { class: 'gap gap-mid' }),
       el('div', { class: 'who' },
@@ -1734,13 +1767,14 @@ const found = () => (view.outcome ? view.outcome.issues.length : view.steps.filt
 const resultsUrl = () => view.outcome?.replayUrl ?? walkUrl;
 
 /**
- * The end screen's face, as the web's outcomes have it (REN-2331, src/app-rpc/walk-outcome.ts): got through is
- * delighted, with friction or got partway is confused. No verdict (no boolean `finished`) is no mood.
+ * The end screen's face: got through is delighted; got through with friction is calm (confident), never the frown
+ * that reads as a crash; got partway or out of time is confused. No verdict (no boolean `finished`) is no mood.
  */
+const ENDING_MOOD = { through: 'delighted', friction: 'confident' };
 function mood(state) {
   if (state === 'failed') return 'confused';
   const ending = state === 'done' ? verdict() : null;
-  return ending === 'through' ? 'delighted' : ending ? 'confused' : 'neutral';
+  return ending ? (ENDING_MOOD[ending] ?? 'confused') : 'neutral';
 }
 
 /** A finished walk's outcome, as the web names it: through, friction or partway (out of time, where its time limit ended it); null with no verdict. */
@@ -2076,10 +2110,11 @@ function outScreen() {
   // scanBox takes the detector out of the page and into this screen).
   const list = document.getElementById('findings-list');
   if (list) list.dataset.labelSlop = COPY.out.slopGroup;
-  // Squint and Notan test open on their question, which is their heading; their name shows only if the look can't open.
+  // Squint test, Notan test and Heat map open on their question, which is their heading; their name shows only if they can't open.
   const looks = OUT_TOOLS[pre.out] === 'focus' && !unread();
+  const asks = !unread() && (looks ? focus?.state !== 'failed' : pre.out === 'heat' && heat?.state !== 'failed');
   const box = pre.out === 'slop' || unread() ? scanBox() : pre.out === 'align' ? checkBox() : looks ? focusBox() : heatBox();
-  return [top(hereUrl, { back: leaveTool, act: 'out-back', none: null }), looks && focus?.state !== 'failed' ? null : el('h1', { class: 'hd out-hd', text: COPY.out[pre.out][0] }),
+  return [top(hereUrl, { back: leaveTool, act: 'out-back', none: null }), asks ? null : el('h1', { class: 'hd out-hd', text: COPY.out[pre.out][0] }),
   el('div', { class: `out-body out-${looks ? 'focus' : pre.out}` }, box)];
 }
 
@@ -2437,7 +2472,7 @@ async function start() {
       settling = setTimeout(() => { if (siteOf(hereUrl) !== asked && screen() === 'home' && pre.personas !== undefined && account?.signedIn === true && account.pro !== false) void loadPersonas(); }, 500);
     };
     // Without Pro, back from another tab or the tab gone elsewhere (paid there, maybe): asked again.
-    chrome.tabs.onActivated.addListener(() => { movedAt = 0; if (screen() === 'not-pro') relook(); void look().then(() => { moved(); render(); }); });
+    chrome.tabs.onActivated.addListener(() => { movedAt = 0; if (screen() === 'not-pro') relook(); void look().then(() => { moved(); turned(); render(); }); });
     // Scan, and the screens before Pro, name the tab's site: drawn again only when the site changes, as a redraw moves its box.
     // Only the #fragment moved (a page that marks its section in the address as it scrolls): the same page, nothing to draw.
     // Chrome sends it with a status, as it does a load: `loading` and the address, then `complete`.
@@ -2466,8 +2501,8 @@ async function start() {
     const [{ view: kept }, { connected: just } = {}] = await Promise.all([chrome.storage.session.get('view'), Promise.resolve(chrome.storage.session.get('connected')).catch(() => ({})), look(), knowWalk()]);
     // Register this tab-scoped panel with the toolbar so clicking the icon again toggles it closed and closing disables it.
     // Skip for standalone site-approval popup windows so closing them never touches tab sidePanel options.
-    if (!sitePrompt && Number.isInteger(here) && typeof chrome.runtime?.connect === 'function') {
-      const panelTab = here;
+    if (!sitePrompt && Number.isInteger(here)) ownTab ??= here;
+    if (!sitePrompt && ownTab !== null && typeof chrome.runtime?.connect === 'function') {
       let panelClosing = false;
       addEventListener('pagehide', () => { panelClosing = true; });
       const registerPanel = () => {
@@ -2484,7 +2519,7 @@ async function start() {
           panelPort?.onDisconnect?.addListener(() => {
             if (!panelClosing && chrome.runtime?.id && Date.now() - connectedAt > 250) setTimeout(registerPanel, 0);
           });
-          panelPort?.postMessage({ tabId: panelTab });
+          panelPort?.postMessage({ tabId: ownTab });
         } catch { /* worker unavailable */ }
       };
       registerPanel();

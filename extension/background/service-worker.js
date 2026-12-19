@@ -241,19 +241,14 @@ function reportScanFailure(tabId, raw, scanId) {
   chrome.runtime.sendMessage({ action: 'scan-failed', tabId, message, tooBig }).catch(() => {});
 }
 
-// The outlines show only while Slop check is open in the side panel (popup/popup.js `outlines`): the windows where it
-// was left, whose scanned pages have theirs put away. A scan still on its way when it is left draws hidden.
+// The outlines show only while Slop check is open in the side panel with its tab in front (popup/popup.js `outlines`): the
+// tabs where it was left, switched away from or closed have theirs put away. A scan still on its way then draws hidden.
 const putAway = new Set();
-async function showOutlines({ windowId, tabId, visible }) {
-  if (visible) putAway.delete(windowId); else putAway.add(windowId);
-  // The tab in front at once: the panel asks for its state next.
+function showOutlines(tabId, visible) {
+  if (visible) putAway.delete(tabId); else putAway.add(tabId);
   if (tabState.has(tabId)) getState(tabId).overlaysVisible = visible;
-  for (const { id } of await chrome.tabs.query({ windowId })) {
-    const now = !putAway.has(windowId);
-    if (tabState.has(id)) getState(id).overlaysVisible = now;
-    // Only a page with the content script answers.
-    chrome.tabs.sendMessage(id, { action: 'set-overlays', visible: now }).catch(() => {});
-  }
+  // Only a page with the content script answers.
+  chrome.tabs.sendMessage(tabId, { action: 'set-overlays', visible }).catch(() => {});
 }
 
 /**
@@ -263,7 +258,8 @@ async function showOutlines({ windowId, tabId, visible }) {
 // `unfold`: a pick's check asks the core for every element of each rule (`unfoldRepeats`), never one finding that counts
 // the rest ("(and 3 more)"), so what is inside the pick is known, not guessed (Paul, Loop 01a25907).
 async function sendScanToTab(tabId, { byHand = false, outlined = true, quiet = false, unfold = false } = {}) {
-  const away = new Set(putAway);
+  // Away before the press, not since it.
+  const back = byHand && putAway.delete(tabId);
   const state = getState(tabId);
   const scanId = crypto.randomUUID();
   const isCurrent = () => tabState.get(tabId) === state && state.scanId === scanId;
@@ -296,14 +292,7 @@ async function sendScanToTab(tabId, { byHand = false, outlined = true, quiet = f
     if (!isCurrent()) return;
     const config = { ...(await buildScanConfig()), ...(unfold ? { unfoldRepeats: true } : {}) };
     if (!isCurrent()) return;
-    const outlines = outlined ? {} : { outlines: false };
-    if (outlined && (away.size || putAway.size)) {
-      const { windowId } = await chrome.tabs.get(tabId);
-      if (!isCurrent()) return;
-      // Away before the press, not since it.
-      if (byHand && away.has(windowId)) { putAway.delete(windowId); outlines.outlines = true; }
-      else if (putAway.has(windowId)) outlines.outlines = false;
-    }
+    const outlines = !outlined || putAway.has(tabId) ? { outlines: false } : back ? { outlines: true } : {};
     await chrome.tabs.sendMessage(tabId, { action: 'scan', config, scanId, ...outlines });
   } catch (err) {
     reportScanFailure(tabId, `Couldn’t start the scan: ${err?.message || err}`, scanId);
@@ -376,6 +365,15 @@ globalThis.impeccableLooks = { align: (tabId) => measureTab(tabId, 'align'), mea
     if (checkTurns.get(tabId) !== turn) return null;
     nextCheckTurn(tabId);
     return alignMarks({ action: 'align-clear', tabId });
+  },
+  // The side panel closed: a word it sends as it goes can be lost, so Slop check's outlines are put away and its Align
+  // check let go of here. A worker started anew since knows of no check, the panel's included, and takes the marks off
+  // all the same.
+  panelClosed: (tabId) => {
+    showOutlines(tabId, false);
+    const turn = panelChecks.get(tabId);
+    panelChecks.delete(tabId);
+    return globalThis.impeccableLooks.clearCheck(tabId, turn);
   } };
 
 // The detector's scan of a tab, to its end: its findings, or why it stopped. A scan another one replaced, a failure, or one
@@ -416,6 +414,8 @@ function scanToEnd(tabId, { quiet = false, unfold = false } = {}) {
 // never puts its rows on the page.
 const checkTurns = new Map();
 const nextCheckTurn = (tabId) => { const turn = (checkTurns.get(tabId) ?? 0) + 1; checkTurns.set(tabId, turn); return turn; };
+/** The side panel's own newest check of each tab, by its turn. */
+const panelChecks = new Map();
 // `design: false`: alignment and optical alone, without the detector (Align check), with alignment's marks on the page;
 // each row then has `miss: { card, name, say }`, what its card says.
 async function checkTab(tabId, { selector = '', design = true } = {}) {
@@ -687,7 +687,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   else if (msg.action === 'check') {
     if (!fromExtensionPage(sender) || !Number.isInteger(msg.tabId)) sendResponse({ ok: false, why: 'origin' });
-    else checkTab(msg.tabId, { design: msg.design !== false }).then(sendResponse, () => sendResponse({ ok: false, why: 'page' }));
+    else {
+      checkTab(msg.tabId, { design: msg.design !== false }).then(sendResponse, () => sendResponse({ ok: false, why: 'page' }));
+      panelChecks.set(msg.tabId, checkTurns.get(msg.tabId));
+    }
   }
 
   else if (msg.action === 'align' || msg.action === 'optical') {
@@ -701,7 +704,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   else if (msg.action === 'outlines') {
-    if (fromExtensionPage(sender) && Number.isInteger(msg.windowId)) void showOutlines({ windowId: msg.windowId, tabId: msg.tabId, visible: msg.visible === true }).catch(() => {});
+    if (fromExtensionPage(sender) && Number.isInteger(msg.tabId)) showOutlines(msg.tabId, msg.visible === true);
     sendResponse({ ok: true });
   }
 
@@ -716,6 +719,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   else if (msg.action === 'toggle-overlays' && tabId) {
+    putAway.delete(tabId);
     chrome.tabs.sendMessage(tabId, { action: 'toggle-overlays' }).catch(() => {});
     sendResponse({ ok: true });
   }
@@ -798,4 +802,5 @@ chrome.webNavigation?.onCompleted?.addListener((details) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   void cancelTabScans(tabId);
   tabState.delete(tabId);
+  putAway.delete(tabId);
 });

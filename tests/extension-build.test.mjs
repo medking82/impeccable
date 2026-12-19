@@ -1080,6 +1080,29 @@ describe('extension instruments', () => {
     assert.equal(clears(), before + 1, 'the newest check is cleared when it is the one named');
   });
 
+  // The panel's own word as it closes can be lost (seen in Chrome 152), which left Align check's marks on the page.
+  it('takes the side panel’s check off the page when the panel closes, never another’s', async () => {
+    const h = checkHarness({ shown: { ok: true, unsure: false, rows: [] } });
+    const { impeccableLooks: looks } = h.context;
+    const clears = () => h.tabMessages.filter((m) => m.action === 'align-clear').length;
+    const panelCheck = () => new Promise((done) => { h.listeners.message({ action: 'check', tabId: 7, design: false }, { id: 'test', url: 'moz-extension://test/walks/panel/panel.html?tab=7' }, done); });
+    await panelCheck();
+    let before = clears();
+    await looks.panelClosed(7);
+    assert.equal(clears(), before + 1);
+    const cut = panelCheck();
+    await looks.panelClosed(7);
+    assert.equal((await cut).why, 'replaced', 'one still at work never draws');
+    await panelCheck();
+    await looks.check(7, { selector: '.card' });
+    before = clears();
+    assert.equal(await looks.panelClosed(7), null, 'an agent’s newer check stays');
+    assert.equal(clears(), before);
+    const woken = checkHarness({});
+    await woken.context.impeccableLooks.panelClosed(7);
+    assert.deepEqual(woken.tabMessages.map((m) => m.action).sort(), ['align-clear', 'set-overlays'], 'a worker started anew takes marks and outlines off too');
+  });
+
   it('answers a pick that left the page as gone, and takes its quiet off', async () => {
     const h = checkHarness({ shown: { rows: [], gone: true } });
     const answer = await h.context.impeccableLooks.check(7, { selector: '.card' });
@@ -1239,26 +1262,24 @@ describe('Heat map’s scores', () => {
 describe('outlines on the page while Slop check is open', () => {
   const panel = { id: 'test', url: 'moz-extension://test/walks/panel/panel.html' };
   const settle = async () => { for (let n = 0; n < 30; n += 1) await new Promise((r) => setImmediate(r)); };
-  /** Tabs 7 and 8 in one window, 9 in another. `told`: what the tabs heard since last asked. */
+  /** `told`: what the tabs heard since last asked. */
   function windows(options = {}) {
     const h = scannerHarness({ existingHost: true, ...options });
-    const tabs = [{ id: 7, windowId: 1 }, { id: 8, windowId: 1 }, { id: 9, windowId: 2 }];
-    h.context.chrome.tabs.query = async ({ windowId }) => tabs.filter((tab) => tab.windowId === windowId);
-    h.context.chrome.tabs.get = async (id) => tabs.find((tab) => tab.id === id);
+    const closePanel = async (id) => { await h.context.impeccableLooks.panelClosed(id); await settle(); };
     const say = async (message, from = panel) => { let answer; h.listeners.message(message, from, (said) => { answer = said; }); await settle(); return answer; };
     const told = () => h.tabMessages.splice(0).filter((m) => ['set-overlays', 'scan'].includes(m.action)).map((m) => [m.tabId, m.action, m.visible ?? m.outlines]);
-    return { say, told, close: (id) => h.listeners.removed(id), shown: async () => (await say({ action: 'get-state', tabId: 7 })).overlaysVisible };
+    return { say, told, closePanel, close: (id) => h.listeners.removed(id), shown: async () => (await say({ action: 'get-state', tabId: 7 })).overlaysVisible };
   }
-  const leave = { action: 'outlines', windowId: 1, tabId: 7, visible: false };
+  const leave = { action: 'outlines', tabId: 7, visible: false };
 
-  it('hides them on every page of its window as it is left, and brings them back', async () => {
+  it('hides them on its own page as it is left, no other, and brings them back', async () => {
     const h = windows();
     await h.say({ action: 'scan', tabId: 7 });
     assert.deepEqual(h.told(), [[7, 'scan', undefined]]);
     await h.say(leave);
-    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', false], [8, 'set-overlays', false]], false]);
+    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', false]], false]);
     await h.say({ ...leave, visible: true });
-    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', true], [8, 'set-overlays', true]], true]);
+    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', true]], true]);
   });
 
   it('draws a scan still on its way hidden', async () => {
@@ -1266,6 +1287,46 @@ describe('outlines on the page while Slop check is open', () => {
     const h = windows({ inject: () => new Promise((r) => { inject = r; }) });
     await h.say({ action: 'scan', tabId: 7 });
     await h.say(leave);
+    inject();
+    await settle();
+    assert.deepEqual(h.told().at(-1), [7, 'scan', false]);
+  });
+
+  // The panel's own word as it closes can be lost (seen in Chrome 152), which left them on the page.
+  it('puts them away on a tab whose panel closes, there alone, until Slop check is open there again', async () => {
+    const h = windows();
+    await h.say({ action: 'scan', tabId: 7 });
+    h.told();
+    await h.closePanel(7);
+    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', false]], false]);
+    await h.say({ action: 'disabled-rules-changed', tabId: 7 });
+    assert.deepEqual(h.told(), [[7, 'scan', false]], 'a settings rescan draws none');
+    await h.say({ action: 'outlines', tabId: 8, visible: true });
+    assert.deepEqual(h.told(), [[8, 'set-overlays', true]], 'Slop check on another tab brings back its own');
+    await h.say({ ...leave, visible: true });
+    assert.deepEqual([h.told(), await h.shown()], [[[7, 'set-overlays', true]], true]);
+    // Catches (Greptile on #2255) a show still on its way overtaking the close after it.
+    void h.say({ ...leave, visible: true });
+    await h.closePanel(7);
+    assert.deepEqual([h.told().at(-1), await h.shown()], [[7, 'set-overlays', false], false]);
+    await h.say({ action: 'scan', tabId: 7 });
+    assert.deepEqual(h.told(), [[7, 'scan', true]], 'as does Scan pressed there');
+  });
+
+  it('leaves Show outlines, pressed while they were away, to stand', async () => {
+    const h = windows();
+    await h.say(leave);
+    await h.say({ action: 'toggle-overlays', tabId: 7 });
+    h.told();
+    await h.say({ action: 'disabled-rules-changed', tabId: 7 });
+    assert.deepEqual(h.told(), [[7, 'scan', undefined]]);
+  });
+
+  it('draws a scan still on its way as its panel closes hidden', async () => {
+    let inject;
+    const h = windows({ inject: () => new Promise((r) => { inject = r; }) });
+    await h.say({ action: 'scan', tabId: 7 });
+    await h.closePanel(7);
     inject();
     await settle();
     assert.deepEqual(h.told().at(-1), [7, 'scan', false]);
@@ -1295,7 +1356,7 @@ describe('outlines on the page while Slop check is open', () => {
     h.told();
     await h.say({ action: 'scan' }, page);
     assert.deepEqual(h.told(), [[7, 'scan', false]]);
-    await h.say({ action: 'outlines', windowId: 1, visible: true }, page);
+    await h.say({ action: 'outlines', tabId: 7, visible: true }, page);
     assert.deepEqual(h.told(), []);
   });
 });
