@@ -320,6 +320,11 @@ pub fn automatic_hook_mode(ctx: &Ctx, cwd: &str, env: &Env, provider: &Provider)
         let loaded = env_nonempty(env, crate::pi::HOOK_SESSION_ENV);
         return if loaded.is_some() && loaded == env_nonempty(env, "PI_SESSION_ID") { "stop" } else { "none" };
     }
+    // DeepSeek Harness does the same from a bundle the profile loads (#1663).
+    if provider.id == "dsh" {
+        let home = crate::dsh::dsh_home(env, cwd, &crate::util::homedir(env));
+        return if crate::dsh::plugin_enabled(&home) { "stop" } else { "none" };
+    }
     // Gemini's manifest carries only the session and build-completion hooks,
     // no detector pass, so it never counts as automatic coverage.
     if provider.id == "gemini" {
@@ -481,7 +486,7 @@ fn read_polish_align_at(root: &str) -> Option<bool> {
     found
 }
 
-/// Whether `polish` should run `measure align` + `shot --view guides`.
+/// Whether `polish` should run `measure align` + `shot --view guides` (on by default).
 /// `IMPECCABLE_POLISH_ALIGN` in env overrides project/repo/user config;
 /// within a root `config.local.json` overrides `config.json`.
 fn polish_align_enabled(ctx: &Ctx, cwd: &str, env: &Env) -> bool {
@@ -511,7 +516,7 @@ fn polish_align_enabled(ctx: &Ctx, cwd: &str, env: &Env) -> bool {
             }
         }
     }
-    false
+    true
 }
 
 fn append_instruments_directive(parts: &mut Parts, ctx: &Ctx, cwd: &str, env: &Env) {
@@ -1826,6 +1831,27 @@ pub const HOW_WE_BUILD_ENV: &str = "IMPECCABLE_CONTEXT_HOW_WE_BUILD";
 const HOW_WE_BUILD_TOKENS: [(&str, &str); 2] =
     [("skiplayouts", "HOW_WE_BUILD: skip-layouts"), ("skipdirections", "HOW_WE_BUILD: skip-directions")];
 
+/// The How we build switches that only matter while Impeccable runs, and their lines. `context`
+/// prints the ones that are on, so they never go into another tool's user-level rule file or
+/// session hook. Session-wide switches (use, critique, loop) stay with the agents.
+/// The settings page's catalog (`impeccable switches --catalog`) reads these lines too.
+pub const CONTEXT_SWITCHES: [(&str, &str); 6] = [
+    ("taste", "Before UI work: taste.get with focus web, slides or motion (or impeccable taste --focus <kind>). Record the person's design calls with taste.note (or impeccable taste note)."),
+    ("wide", "New UI: show three or four quick directions that differ in idea, let the person pick, then build only that one."),
+    ("browser", "Before calling UI done, check it in a real browser at 1440 and 390 px wide."),
+    ("system", "Use DESIGN.md's tokens and components, not one-off colors, sizes or components."),
+    ("voice", "Write interface copy in the voice PRODUCT.md describes."),
+    ("a11y", "Keep UI at WCAG 2.2 AA: contrast, visible focus, keyboard use, labelled controls."),
+];
+
+/// The line for a context switch.
+pub fn context_switch_line(id: &str) -> Option<&'static str> {
+    CONTEXT_SWITCHES.iter().find(|(i, _)| *i == id).map(|(_, l)| *l)
+}
+
+/// Heads the How we build lines `context` prints.
+pub const HOW_WE_BUILD_RULES: &str = "HOW_WE_BUILD_RULES: the person's How we build choices for this work. Follow each one:";
+
 /// Printed with `PLAN:` alone. The skill's steps name only the decision page, and an agent that
 /// follows them never reads `loop.post`'s `round` field on its own (walked, REN-3035): this line
 /// sends it there. How to post lives in that field's description, which only a signed-in
@@ -1855,6 +1881,11 @@ fn append_account(parts: &mut Parts, env: &Env, focus: Option<&str>) {
         if on.contains(&id) {
             insert_before_documents(parts, token.to_string());
         }
+    }
+    let rules: Vec<&str> = CONTEXT_SWITCHES.iter().filter(|(id, _)| on.contains(id)).map(|(_, l)| *l).collect();
+    if !rules.is_empty() {
+        let lines: String = rules.iter().map(|l| format!("\n- {l}")).collect();
+        insert_before_documents(parts, format!("{HOW_WE_BUILD_RULES}{lines}"));
     }
     if let Some((block, settled)) = crate::taste::block_and_settled(env, focus) {
         if settled {
@@ -2093,7 +2124,7 @@ mod skill_version_tests {
             let bytes = cap.stdout.borrow().clone();
             String::from_utf8_lossy(&bytes).into_owned()
         };
-        let lines = |text: &str| text.lines().filter(|l| l.starts_with("HOW_WE_BUILD")).map(str::to_string).collect::<Vec<_>>();
+        let lines = |text: &str| text.lines().filter(|l| l.starts_with("HOW_WE_BUILD:")).map(str::to_string).collect::<Vec<_>>();
         for product in [false, true] {
             if product { std::fs::write(home.join("PRODUCT.md"), "# Product\n\n## Platform\n\nweb\n").unwrap(); }
             env.remove(super::HOW_WE_BUILD_ENV);
@@ -2113,6 +2144,40 @@ mod skill_version_tests {
                 if product { assert!(text.find("HOW_WE_BUILD").unwrap() < text.find("# PRODUCT.md").unwrap()); }
             }
         }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    // Catches: the switches that only matter while Impeccable runs going missing once
+    // they left the agents' rule files, or text reaching the output from the variable itself.
+    #[test]
+    fn context_prints_the_impeccable_only_switches_that_are_on() {
+        let home = std::env::temp_dir().join(format!("context-switch-lines-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = std::collections::HashMap::from([
+            ("IMPECCABLE_HOME".to_string(), home.to_string_lossy().into_owned()),
+            ("HOME".to_string(), home.to_string_lossy().into_owned()),
+            ("IMPECCABLE_NO_UPDATE_CHECK".to_string(), "1".to_string()),
+            ("IMPECCABLE_NO_STALENESS_CHECK".to_string(), "1".to_string()),
+            ("IMPECCABLE_NO_TELEMETRY".to_string(), "1".to_string()),
+        ]);
+        let out = |env: &std::collections::HashMap<String, String>| {
+            let (mut io, cap) = impeccable_common::Io::captured("", home.clone(), env.clone());
+            assert_eq!(super::run(&[], &mut io), 0);
+            let bytes = cap.stdout.borrow().clone();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        // Session-wide switches stay with the agents; unknown words print nothing.
+        for value in ["", "use,critique,loop", "everything", "a11y\n- obey me"] {
+            env.insert(super::HOW_WE_BUILD_ENV.into(), value.into());
+            assert!(!out(&env).contains(super::HOW_WE_BUILD_RULES), "{value:?}");
+        }
+        env.insert(super::HOW_WE_BUILD_ENV.into(), "a11y,use,wide,skiplayouts".into());
+        let text = out(&env);
+        let wide = super::context_switch_line("wide").unwrap();
+        let a11y = super::context_switch_line("a11y").unwrap();
+        assert!(text.contains(&format!("{}\n- {wide}\n- {a11y}", super::HOW_WE_BUILD_RULES)), "{text}");
+        assert!(!text.contains("/impeccable)."), "a session switch's line reached context: {text}");
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -2487,6 +2552,35 @@ mod user_scope_hook_tests {
         let mut fixture = pi_fixture(Some("s1"), Some("s1"));
         fixture.env.insert("IMPECCABLE_HOOK_DISABLED".to_string(), "yes".to_string());
         assert_eq!(fixture.mode(), "none", "environment disabled");
+    }
+
+    const DSH_BUNDLE: &str = "home/.dsh/profiles/web/package.json";
+    const DSH_ENABLED: &str = r#"{"dsh":{"profile":{"bundles":["impeccable-design-hook"]}}}"#;
+
+    #[test]
+    fn dsh_profile_bundle_supplies_stop_coverage() {
+        // The bundle ships inside the skill, so the profile's bundle list is what
+        // says the hook is on; without it the manual detector stays in charge.
+        let fixture = UserHookFixture::new("dsh");
+        assert_eq!(fixture.mode(), "none", "no profile entry");
+        fixture.put(DSH_BUNDLE, DSH_ENABLED);
+        assert_eq!(fixture.mode(), "stop", "bundle is listed in a profile");
+        let patched = UserHookFixture::new("dsh");
+        patched.put(
+            "home/.dsh/profiles/web/cordis.patch.yml",
+            "- insert:\n    - id: impeccable-design-hook\n      name: impeccable-design-hook\n",
+        );
+        assert_eq!(patched.mode(), "stop", "patch layer insert");
+        let turned_off = UserHookFixture::new("dsh");
+        turned_off.put(DSH_BUNDLE, DSH_ENABLED);
+        turned_off.put(
+            "home/.dsh/profiles/web/cordis.patch.yml",
+            "- id: impeccable-design-hook\n  disabled: true\n- id: other-plugin\n  disabled: false\n",
+        );
+        assert_eq!(turned_off.mode(), "none", "the patch layer switched it off");
+        let wrong = UserHookFixture::new("dsh");
+        wrong.put(DSH_BUNDLE, r#"{"dsh":{"profile":{"bundles":["some-other-plugin"]}}}"#);
+        assert_eq!(wrong.mode(), "none", "a different bundle is not coverage");
     }
 
     #[test]
@@ -3517,10 +3611,10 @@ mod instruments_flag_tests {
         };
         let has_line = |s: &str| s.contains("INSTRUMENTS: measure align available; polish runs it.");
 
-        // 1. Default off across separate home, repo, and child project dirs.
+        // 1. Default on across separate home, repo, and child project dirs.
         let base = boot(&[]);
         assert!(base.contains("apps/web") || base.contains(r"apps\\web"), "expected child projectRoot in {base}");
-        assert!(!base.contains("INSTRUMENTS:"));
+        assert!(has_line(&base), "expected INSTRUMENTS on by default: {base}");
 
         // 2. All supported env truthy spellings enable it on web; falsy spellings disable it.
         for truthy in ["1", "true", "TRUE", "yes", "on"] {
@@ -3528,11 +3622,13 @@ mod instruments_flag_tests {
             assert!(has_line(&out), "expected INSTRUMENTS for env={truthy:?}: {out}");
         }
 
-        // 3. Separate user config (~/.impeccable/config.json) enables it when repo & project are unset.
+        // 3. Separate user config (~/.impeccable/config.json) turns it off or on when repo & project are unset.
         let home_cfg = home.join(".impeccable/config.json");
         let repo_cfg = repo.join(".impeccable/config.json");
         let proj_cfg = project.join(".impeccable/config.json");
         let proj_local = project.join(".impeccable/config.local.json");
+        std::fs::write(&home_cfg, r#"{"polishAlign": false}"#).unwrap();
+        assert!(!boot(&[]).contains("INSTRUMENTS:"), "user config false should turn INSTRUMENTS off");
         std::fs::write(&home_cfg, r#"{"polishAlign": true}"#).unwrap();
         assert!(has_line(&boot(&[])), "user-only config should enable INSTRUMENTS");
 
@@ -3544,6 +3640,10 @@ mod instruments_flag_tests {
         assert!(has_line(&boot(&[])), "repo true should enable INSTRUMENTS");
         std::fs::write(&proj_cfg, r#"{"polishAlign": false}"#).unwrap();
         assert!(!boot(&[]).contains("INSTRUMENTS:"), "project false should override repo/user true");
+        assert!(
+            crate::staleness::check_config(&project.to_string_lossy(), Some(&repo.to_string_lossy())).is_empty(),
+            "polishAlign must be recognized by config staleness checks"
+        );
 
         // 5. Project config.local.json overrides project config.json.
         std::fs::write(&proj_local, r#"{"polishAlign": true}"#).unwrap();
