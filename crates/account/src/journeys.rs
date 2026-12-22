@@ -25,6 +25,7 @@ mod approve;
 mod find;
 mod lines;
 mod report;
+mod share;
 
 const JOURNEYS: &str = "/cli/v1/journeys";
 const WORKFLOWS: &str = "/cli/v1/workflows";
@@ -56,6 +57,8 @@ const MAX_GOAL: usize = 2000;
 const MAX_URL: usize = 2048;
 /// Characters of a persona's answer the result prints.
 const MAX_ANSWER: usize = 600;
+/// The largest still `journeys still` takes.
+const MAX_STILL: u64 = 5 * 1024 * 1024;
 
 const POLL: Duration = Duration::from_secs(1);
 /// How long a journey is watched before the command stops watching.
@@ -120,9 +123,11 @@ const USAGE: &str = "Usage:
   impeccable journeys personas [--repo <owner/name>] [--app <key>] [--json]
       list the app's personas: who can take a journey, by name and role;
       outside a repository, your own
-  impeccable journeys list [--repo <owner/name>] [--pr <n>] [--limit <n>] [--before <time>] [--json]
-      your journeys, newest first, with the id to read each one by; with
-      --pr, everyone's journeys Impeccable ran on that pull request
+  impeccable journeys list [--repo <owner/name>] [--app <key>] [--pr <n>] [--state <state>]
+                           [--after <time>] [--before <time>] [--limit <n>] [--json]
+      your journeys, newest first, with the id to read each one by and its
+      repository; with --pr, everyone's journeys Impeccable ran on that pull
+      request
   impeccable journeys status <id | run id | link> [--wait <seconds>] [--steps] [--json]
       how a journey went, or where it stands: the result and the things to
       fix; with --steps or --json, everything its replay shows; with --wait,
@@ -137,6 +142,13 @@ const USAGE: &str = "Usage:
       their card, and they take journeys on any site with --as <slug>
   impeccable journeys personas remove <slug> [--json]
       delete one of your own personas for good
+  impeccable journeys still <id> <step> [--json]
+      save a step's picture to a file and print where; its link on the
+      journey's page needs a web sign-in, this uses your login
+  impeccable journeys share <id> [--revoke] [--json]
+      make the link an ended journey's page makes with Share: anyone with
+      it can watch the journey without signing in, for 30 days, and a new
+      one turns the one before off; --revoke turns it off
 
 Options:
   --url <address>      where the journey starts, such as http://localhost:5173/todos
@@ -162,6 +174,9 @@ Options:
   --limit <n>          journeys list: how many (default 20, at most 50)
   --before <time>      journeys list: only ones asked for before this time,
                        such as the one it printed for older journeys
+  --after <time>       journeys list: only ones asked for at or after this time
+  --state <state>      journeys list: only ones in this state, such as done,
+                       failed or cancelled
   --repo <owner/name>  the repository (default: this checkout's origin).
                        Outside a checkout, a journey with --url runs in your
                        own space, with your own personas
@@ -198,8 +213,9 @@ Exit codes:
   4  not signed in: run `impeccable login`, then try again
   With several devices: 2 if any couldn't start, else 1 if any didn't get
   there, else 0. --detach exits 0 once the journey has started, journeys
-  stop 0 once it is called off (or had already ended), and journeys answer
-  0 once the answer is taken.";
+  stop 0 once it is called off (or had already ended), journeys answer
+  0 once the answer is taken, and journeys share 0 once the link is made
+  or turned off.";
 
 /// The help, naming the sign-in command as this run's sign-in lines spell it.
 pub(crate) fn usage(env: &HashMap<String, String>) -> String {
@@ -644,6 +660,9 @@ fn plan_shape(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
+/// The states `journeys list --state` takes, as the service names them.
+const LISTED_STATES: [&str; 7] = ["queued", "waiting_for_browser", "walking", "reviewing", "done", "failed", "cancelled"];
+
 /// A time `journeys list --before` takes, as the service writes one
 /// (`2026-12-14`, `2026-12-14T09:30:00.000Z`).
 fn time_shape(t: &str) -> bool {
@@ -970,6 +989,8 @@ struct Args {
     plan: Option<String>,
     limit: Option<String>,
     before: Option<String>,
+    after: Option<String>,
+    state: Option<String>,
     /// `--disability`: how a persona `personas create` makes lives with one.
     disability: Option<String>,
     new: bool,
@@ -979,6 +1000,8 @@ struct Args {
     detach: bool,
     json: bool,
     steps: bool,
+    /// `--revoke`: `journeys share` turns the link off.
+    revoke: bool,
     help: bool,
     words: Vec<String>,
 }
@@ -998,6 +1021,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--detach" => Some(&mut a.detach),
             "--json" => Some(&mut a.json),
             "--steps" => Some(&mut a.steps),
+            "--revoke" => Some(&mut a.revoke),
             "--no-wait-preview" => Some(&mut a.no_wait_preview),
             "--help" | "-h" => Some(&mut a.help),
             _ => None,
@@ -1025,6 +1049,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
             "--device" => a.devices.push(value),
             "--limit" => a.limit = Some(value),
             "--before" => a.before = Some(value),
+            "--after" => a.after = Some(value),
+            "--state" => a.state = Some(value),
             "--plan" => a.plan = Some(value),
             "--disability" => a.disability = Some(value),
             _ => return None,
@@ -1872,6 +1898,59 @@ fn stop(id: &str, door: &mut Door, say: &Say, io: &mut Io) -> Result<i32, Stop> 
     Ok(0)
 }
 
+/// `journeys still`: one step's picture, read with this login and saved where
+/// an agent can open it. A still's link on the journey's page needs a web
+/// sign-in, which an agent in a terminal does not have.
+fn still(id: &str, step: u32, door: &mut Door, say: &Say, io: &mut Io) -> Result<i32, Stop> {
+    let url = format!("{}{JOURNEYS}/{id}/stills/{step}", door.account.issuer);
+    let (bytes, kind) = door
+        .session
+        .call(|client, token| client.get_bytes(&url, token, Some("content-type"), MAX_STILL))
+        .map_err(|e| no_still(e, id, step, door))?;
+    let ext = match kind.as_deref().and_then(|t| t.split(';').next()).map(str::trim) {
+        Some("image/png") => "png",
+        Some("image/webp") => "webp",
+        Some("image/jpeg") => "jpg",
+        _ => return Err(Stop::Outdated),
+    };
+    let file = std::env::temp_dir().join(format!("impeccable-journey-{id}-step-{step}.{ext}"));
+    std::fs::write(&file, &bytes)
+        .map_err(|e| Stop::Said("not-saved", format!("Couldn't save the picture to {}: {e}.", file.display())))?;
+    let shown = file.display().to_string();
+    if say.json {
+        say.out(io, &json!({ "id": id, "step": step, "file": shown }).to_string());
+    }
+    say.info(io, &format!("Step {step}'s picture is saved to {shown}"));
+    Ok(0)
+}
+
+/// Why `journeys still` got no picture. A service from before stills reached
+/// the terminal has no route for them, a 404 with no code. One with the route
+/// answers `no-outing` both for a journey that isn't theirs and for a step with
+/// no picture; the journey's own status tells those apart.
+fn no_still(e: SessionError, id: &str, step: u32, door: &mut Door) -> Stop {
+    let no_route = matches!(e, SessionError::Api(ApiError::Status { status: 404, code: None, .. }));
+    let stop = stop_of(e, &door.env);
+    if !no_route && stop.code() != "no-outing" {
+        return stop;
+    }
+    let journey = match door.get(&format!("{JOURNEYS}/{id}")) {
+        Ok(journey) => journey,
+        Err(stop) => return stop,
+    };
+    if no_route {
+        return Stop::Said("not-built", "Impeccable doesn't send a journey's pictures to the terminal yet. See them on the journey's page.".into());
+    }
+    let steps = journey["steps"].as_array().map_or(0, Vec::len);
+    let line = format!("Impeccable has no picture for step {step} of that journey.");
+    Stop::Said("no-still", match steps {
+        0 => format!("{line} It has no steps yet."),
+        1 if step > 1 => format!("{line} Only step 1 has one."),
+        _ if step as usize > steps => format!("{line} Steps 1 to {steps} have one."),
+        _ => line,
+    })
+}
+
 /// `journeys personas`: who can take a journey in the app, by name and role.
 fn personas(door: &mut Door, ctx: &Ctx, say: &Say, io: &mut Io) -> Result<i32, Stop> {
     // The person's own when there is no repository: asked with no query at all.
@@ -2091,7 +2170,7 @@ pub fn run(args: &[String], io: &mut Io) -> i32 {
     // A workflow may be called `status` too: with somewhere to start, it is
     // that workflow.
     let sub = match a.words.first().map(String::as_str) {
-        Some(s @ ("status" | "stop" | "saved" | "personas" | "list" | "answer"))
+        Some(s @ ("status" | "stop" | "saved" | "personas" | "list" | "answer" | "still" | "share"))
             if a.url.is_none() && (a.pr.is_none() || s == "list") =>
         {
             Some(s)
@@ -2148,11 +2227,27 @@ fn go(a: &Args, sub: Option<&str>, ctx: &mut Ctx, say: &Say, io: &mut Io) -> Res
         || a.no_wait_preview
         || a.cloud
         || a.disability.is_some();
-    if (a.limit.is_some() || a.before.is_some()) && sub != Some("list") {
-        return Err(usage("--limit and --before go with `journeys list`.".into()));
+    if (a.limit.is_some() || a.before.is_some() || a.after.is_some() || a.state.is_some()) && sub != Some("list") {
+        return Err(usage("--limit, --before, --after and --state go with `journeys list`.".into()));
+    }
+    if a.revoke && sub != Some("share") {
+        return Err(usage("--revoke goes with `journeys share <id>`.".into()));
     }
     let mut devices = Vec::new();
     match sub {
+        Some("share") => {
+            let id = a.words.get(1).filter(|_| a.words.len() == 2).and_then(|w| if id_shape(w) { Some(w.clone()) } else { id_in_link(w) });
+            let Some(id) = id else {
+                let example_cmd = crate::next_step::command(&io.env, "journeys share <id>");
+                return Err(usage(format!("Name the journey by the id it printed, such as `{example_cmd}`.")));
+            };
+            if starts || a.wait.is_some() {
+                return Err(usage("journeys share takes only the journey's id, --revoke and --json.".into()));
+            }
+            let mut door = Door::open(io)?;
+            ctx.id = Some(id.clone());
+            return share::command(&id, a.revoke, &mut door, say, io);
+        }
         Some("answer") => {
             let word = a.words.get(1);
             let id = word.and_then(|w| if id_shape(w) { Some(w.clone()) } else { id_in_link(w) });
@@ -2170,6 +2265,20 @@ fn go(a: &Args, sub: Option<&str>, ctx: &mut Ctx, say: &Say, io: &mut Io) -> Res
             let mut door = Door::open(io)?;
             ctx.id = Some(id.clone());
             return approve::command(&id, body, &mut door, say, io);
+        }
+        Some("still") => {
+            let id = a.words.get(1).and_then(|w| if id_shape(w) { Some(w.clone()) } else { id_in_link(w) });
+            let step = a.words.get(2).filter(|n| n.len() <= 5).and_then(|n| n.parse::<u32>().ok()).filter(|n| *n >= 1);
+            let (Some(id), Some(step), 3) = (id, step, a.words.len()) else {
+                let example_cmd = crate::next_step::command(&io.env, "journeys still <id> 2");
+                return Err(usage(format!("Name the journey by the id it printed, and the step by its number, such as `{example_cmd}`.")));
+            };
+            if starts || a.wait.is_some() {
+                return Err(usage("journeys still takes only the journey's id, the step's number and --json.".into()));
+            }
+            let mut door = Door::open(io)?;
+            ctx.id = Some(id.clone());
+            return still(&id, step, &mut door, say, io);
         }
         Some(sub @ ("status" | "stop")) => {
             let word = a.words.get(1).filter(|_| a.words.len() == 2);
@@ -2220,8 +2329,8 @@ fn go(a: &Args, sub: Option<&str>, ctx: &mut Ctx, say: &Say, io: &mut Io) -> Res
             return Ok(done.code);
         }
         Some("list") => {
-            if a.words.len() != 1 || starts || a.wait.is_some() || a.app.is_some() {
-                return Err(usage("journeys list takes only --repo, --pr, --limit, --before and --json.".into()));
+            if a.words.len() != 1 || starts || a.wait.is_some() {
+                return Err(usage("journeys list takes only --repo, --app, --pr, --state, --after, --before, --limit and --json.".into()));
             }
             let pr = match &a.pr {
                 None => None,
@@ -2239,17 +2348,33 @@ fn go(a: &Args, sub: Option<&str>, ctx: &mut Ctx, say: &Say, io: &mut Io) -> Res
                         .ok_or_else(|| usage("--limit needs a number from 1 to 50.".into()))?,
                 ),
             };
-            if a.before.as_deref().is_some_and(|t| !time_shape(t)) {
-                return Err(usage("--before needs a time, such as 2026-12-14 or 2026-12-14T09:30:00Z.".into()));
+            for (flag, t) in [("--before", &a.before), ("--after", &a.after)] {
+                if t.as_deref().is_some_and(|t| !time_shape(t)) {
+                    return Err(usage(format!("{flag} needs a time, such as 2026-12-14 or 2026-12-14T09:30:00Z.")));
+                }
             }
-            // A pull request's journeys are its repository's: this checkout's when --repo is left out.
-            let repo = match (&a.repo, pr) {
+            if a.state.as_deref().is_some_and(|s| !LISTED_STATES.contains(&s)) {
+                return Err(usage(format!("--state needs one of {}.", LISTED_STATES.join(", "))));
+            }
+            if a.app.as_deref().is_some_and(|k| !app_shape(k)) {
+                return Err(usage("--app needs the app's key, such as main.".into()));
+            }
+            // A pull request's journeys, and an app's, are its repository's: this checkout's when --repo is left out.
+            let repo = match (&a.repo, pr.is_some() || a.app.is_some()) {
                 (Some(repo), _) => Some(repo.clone()),
-                (None, Some(_)) => Some(checkout_repo(io).ok_or(Stop::NoRepo)?),
-                (None, None) => None,
+                (None, true) => Some(checkout_repo(io).ok_or(Stop::NoRepo)?),
+                (None, false) => None,
             };
             let mut door = Door::open(io)?;
-            let page = find::Page { repo: repo.as_deref(), pr, limit, before: a.before.as_deref() };
+            let page = find::Page {
+                repo: repo.as_deref(),
+                app: a.app.as_deref(),
+                pr,
+                state: a.state.as_deref(),
+                after: a.after.as_deref(),
+                limit,
+                before: a.before.as_deref(),
+            };
             return find::list(&mut door, page, say, io);
         }
         Some("personas") if a.words.len() > 1 => return own_persona(a, say, io),

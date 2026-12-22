@@ -1342,6 +1342,66 @@ fn why_a_journey_stopped_partway_is_said_but_never_counted_as_an_issue() {
 }
 
 #[test]
+fn a_list_takes_the_agents_filters_says_when_none_match_and_names_each_repository() {
+    // Catches: --state, --after and --app refused or not sent, a filter that matches nothing read as an account with no
+    // journeys, the hint to older ones dropping the filters, and a row that doesn't say which repository it ran in.
+    let (fake, env) = signed_in("journeys-filters");
+    let run = |args: &[&str]| impeccable(&env, args).output().unwrap();
+    let said = |args: &[&str]| String::from_utf8_lossy(&run(args).stdout).to_string();
+    let filtered = "/cli/v1/journeys?repo=acme%2Fstorefront&app=main&state=done&after=2026-12-01";
+    answer(&fake, "GET", filtered, 200, json!({ "journeys": [] }));
+    let args = ["journeys", "list", "--repo", "acme/storefront", "--app", "main", "--state", "done", "--after", "2026-12-01"];
+    assert_eq!(said(&args), "No journeys match --repo acme/storefront --app main --state done --after 2026-12-01.\n");
+    answer(&fake, "GET", START, 200, json!({ "journeys": [] }));
+    assert!(said(&["journeys", "list"]).starts_with("No journeys yet."));
+
+    let older = "2026-12-14T08:00:00.000Z";
+    let row = |id: &str, repo: Value| json!({ "id": id, "persona": "Mira", "task": "Buy the blue mug", "state": "done", "repo": repo, "createdAt": "2026-12-14T10:02:11.000Z" });
+    answer(&fake, "GET", "/cli/v1/journeys?state=done&limit=2", 200, json!({ "journeys": [row("j1", json!("acme/storefront")), row("j2", Value::Null)], "older": older }));
+    let lines: Vec<String> = said(&["journeys", "list", "--state", "done", "--limit", "2"]).lines().map(str::to_string).collect();
+    assert_eq!(
+        (lines[0].ends_with("Mira · Ended  acme/storefront"), lines[2].ends_with("Mira · Ended"), lines[4].contains(&format!("journeys list --state done --before {older}"))),
+        (true, true, true),
+        "{lines:?}"
+    );
+
+    let out = run(&["journeys", "list", "--state", "running"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--state needs one of queued,"));
+}
+
+#[test]
+fn a_steps_picture_is_saved_with_the_login_and_a_missing_one_is_named() {
+    // Catches: the picture fetched without the login (the fake answers a /cli/ route only to a signed request), the
+    // file not written where it says, a journey with no such step read as journeys being off, and a service without
+    // the route read as a missing picture.
+    let (fake, env) = signed_in("journeys-still");
+    fake.route("GET", "/cli/v1/journeys/j1/stills/2", 200, vec![("content-type", "image/webp".into())], b"RIFF-webp".to_vec());
+    let out = impeccable(&env, &["journeys", "still", "j1", "2", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v = stdout_json(&out);
+    let file = v["file"].as_str().unwrap();
+    assert_eq!((&v["id"], &v["step"], file.ends_with("impeccable-journey-j1-step-2.webp")), (&json!("j1"), &json!(2), true));
+    assert_eq!(std::fs::read(file).unwrap(), b"RIFF-webp");
+    let _ = std::fs::remove_file(file);
+
+    // A step past the journey's last names the steps that have one; a service without the route says so, never "no picture".
+    answer(&fake, "GET", ONE, 200, json!({ "id": "j1", "state": "done", "steps": [{ "n": 1, "did": "Opened /" }, { "n": 2, "did": "Clicked Buy" }] }));
+    answer(&fake, "GET", "/cli/v1/journeys/j1/stills/9", 404, json!({ "error": "no-outing" }));
+    fake.route("GET", "/cli/v1/journeys/j1/stills/1", 404, vec![("content-type", "text/plain".into())], "404 Not Found");
+    for (step, code, said) in [("9", "no-still", "no picture for step 9 of that journey. Steps 1 to 2 have one."), ("1", "not-built", "doesn't send a journey's pictures to the terminal yet")] {
+        let out = impeccable(&env, &["journeys", "still", "j1", step, "--json"]).output().unwrap();
+        assert_eq!((out.status.code(), stdout_json(&out)), (Some(2), json!({ "error": code, "id": "j1" })));
+        let line = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(line.contains(said) && (code == "no-still" || !line.contains("no picture")), "{line}");
+    }
+
+    let out = impeccable(&env, &["journeys", "still", "j1"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(fake.hits("/cli/v1/journeys/j1/stills/9"), 1);
+}
+
+#[test]
 fn personas_of_your_own_are_made_and_removed_outside_any_repository() {
     // Catches: no way to make or remove a persona from the terminal, a create that sends anything but the person's
     // words and choices, a name already taken changed with no word, and `journeys create` read as a goal called create.

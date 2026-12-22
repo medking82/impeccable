@@ -3474,7 +3474,8 @@ Hermes (whose plugin always goes in its user folder) follow the same rule, and
 a project's recorded `accepted` never answers for them.
 
 `logout` takes Impeccable's lines out again, signed in or not (so running it
-again finishes a cleanup that failed). It never does so from a sign-in kept in
+again finishes a cleanup that failed), and also when clearing the stored
+sign-in failed, which still exits 1. It never does so from a sign-in kept in
 its own Impeccable home (`IMPECCABLE_HOME` other than `~/.impeccable`), nor
 while a sign-in to another account service is recorded in the same home: the
 lines are the same for both. A `settings.json` with no Impeccable hook in it
@@ -3486,7 +3487,12 @@ user-level rule file, in both Codex files when `AGENTS.override.md` sits beside
 A Loop line stays word for word: it is Loop's, and `loop disconnect` takes it
 out. It prints `Took Impeccable's lines out of <file>.` for each file it
 changed, and `Couldn't take Impeccable's lines out of <file>: <why>` for each
-it couldn't, then exits 1.
+it couldn't, then exits 1. That covers a Claude Code `settings.json` or a Codex
+`hooks.json` that holds Impeccable's session hook but no longer parses; one
+that doesn't parse and holds no Impeccable hook is the person's and isn't
+named. Codex's session hook goes from `hooks.json` even when the Codex CLI
+isn't on this machine; its trust is taken back only when the CLI is there and
+`IMPECCABLE_NO_CODEX_TRUST` is unset.
 
 ## `login` when already signed in
 
@@ -4323,6 +4329,12 @@ trying the page. A cancelled journey with no replay names its page.
   request, every push, each with the commit it ran on (`head`, short), how
   many issues its review kept (`findings`; nothing when null) and
   its replay link.
+  `--state <state>`, `--after <time>` and `--app <key>` narrow it as MCP's
+  `journey.list` does (`--app` with the repository from `--repo`, else the
+  checkout); every filter goes on each page read and on the `--before` hint.
+  A row ends with its repository (`repo`) when the service sends one. A list
+  that is empty under a filter says `No journeys match <the flags given>.`;
+  only an unfiltered one says `No journeys yet.`
 - `journeys status <id | run id | link> [--wait <seconds>] [--steps]` reads how a
   journey went or where it stands, following it for at most that long first.
   A link to the journey's page (`…/outings/<id>`) is read by the id in it;
@@ -4335,6 +4347,15 @@ trying the page. A cancelled journey with no replay names its page.
   once more if it goes unanswered; with `--wait`, no read starts after that
   time and none runs past it (the first gets at least 2 seconds).
 - `journeys stop <id>` calls one off.
+- `journeys still <id> <step>` reads one step's picture with the CLI's login
+  (`GET /cli/v1/journeys/<id>/stills/<n>`; only the journey's starter gets
+  it), saves it in the temp folder as `impeccable-journey-<id>-step-<n>.<ext>`
+  and prints the path, so an agent with no web sign-in can open it. A
+  `no-outing` 404 reads the journey's status: one that reads exits 2 with
+  `no-still`, naming the steps that have a picture when the step asked for
+  is past its last; one that doesn't is `no-outing`. A 404 with no code is a
+  service from before the route, `not-built` (exit 2) when the journey
+  itself reads there.
 - `journeys answer <id> yes|no|continue` answers what a journey waits on: a
   plan held for its yes, the Yes or No it stands on, or `continue` once the
   person has signed in themselves in the journey's tab. It takes the id or a
@@ -4363,6 +4384,18 @@ trying the page. A cancelled journey with no replay names its page.
   need). When the answer's `chrome.grants` is false (an extension too old to
   take answers from here), a taken Yes or No says it was noted and gives the
   update link.
+- `journeys share <id> [--revoke]` makes the link an ended journey's page
+  makes with Share: anyone with it can watch the journey without signing
+  in, for 30 days. Only its hash is kept, so a second share turns the first
+  link off. The link goes to stdout, with a line before and after it (on
+  stderr with `--json`, which prints the service's answer as sent).
+  `--revoke` turns the link off. It takes the id or a link to the journey's
+  page; `--revoke` with any other journeys command is bad usage. Refusals,
+  each with its own line, exit 2: 404 `no-outing`, 403 `no-access` (GitHub
+  doesn't let the person write to the journey's repository now), 409
+  `not-ended` and 409 `not-shareable`. A journey in the person's own space
+  shares the same way. A bare 404 where the journey itself reads is
+  `not-built`.
 
 The plan. A Chrome start with `--url` and a goal (not `--pr`, a saved
 journey or `--save`) may come back with a plan: `plan.steps`, each `{text,
@@ -4521,7 +4554,7 @@ service adds reaches a script without a new CLI); `{id, state, device, page}`
 for `--detach` (with `needs`, `chrome` and `chromeUntil` when sent); `{id, state, steps,
 issues, transcript, device, page, needs?, chrome?}` for a journey still
 going or waiting on the person; `{state: "needs_confirm", plan}` for a plan
-that waits for a yes; the service's answer as sent for `journeys answer`; `{journeys: [...]}` for several devices; the service's
+that waits for a yes; the service's answer as sent for `journeys answer`; `{id, step, file}` for `journeys still`; `{journeys: [...]}` for several devices; the service's
 answer as sent for `journeys list` (several pages read on: `{journeys,
 older?}`); `{shared}` for a share link;
 `{error, device?, id?}` for anything that stopped the command, where `error`
@@ -4601,6 +4634,10 @@ Requests, all on the account service with the CLI grant:
   lookup reads `lookup` as a journey's id and answers `no-outing`; the CLI
   then asks for the list, and a bare 404 there makes it `not-built` too.
 - `POST /cli/v1/journeys/<id>/cancel` with `{}` answers `{id, state}`.
+- `POST /cli/v1/journeys/<id>/share` with `{}` answers `{id, link,
+  expiresAt}`; with `{revoke: true}`, `{id, link: null, expiresAt: null}`.
+  A `link` that isn't an http(s) address (or isn't null after `revoke`) is
+  `outdated`.
 - `GET /cli/v1/workflows?repo=&app=` answers `{errands: [...]}`;
   `POST /cli/v1/workflows` saves one for `--save` and answers `{errand}`.
 
