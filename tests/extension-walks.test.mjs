@@ -4356,6 +4356,25 @@ describe('walk worker', () => {
       await ops.writes({ open: false });
       assert.deepEqual(await tried('mouse', { action: 'click', x: 16, y: 1, ...marked('delete') }), { asked: ['delete', false], told: [], done: 'Declined', pressed: false }, 'the server’s question, no item');
       assert.deepEqual(await tried('mouse', { action: 'click', x: 1, y: 1, item: 'Add the Pothos to basket', ...marked('pay') }, 'yes'), { asked: null, told: [], done: 'NotAllowed', pressed: false }, 'the server’s pay, by its mark');
+      // A button named past the 40 characters `submitsAt` reads, in no row that can be told: its own words say what it
+      // is, so the server's question is put. Words that are in neither its name nor a row still hold it, and so does a
+      // clickable box that is no button, whose words can be many rows'.
+      const long = 'Delete all the finished to-dos from our shared family list';
+      for (const [label, x, made, item, held] of [
+        ['its own long name', 30, node('button', long, { type: 'button' }), long, false],
+        ['a long aria-label', 31, node('div', '×', { role: 'button', 'aria-label': long }), long, false],
+        ['an icon in it', 34, node('svg', '', { role: 'img' }, node('button', long, { type: 'button' }), false), long, false],
+        ['another item than the long name says', 32, node('button', long, { type: 'button' }), 'Delete Calathea', true],
+        ['a clickable box, no button', 33, node('div', `Calathea Delete Pothos Delete ${long}`, { onclick: '' }), 'Delete Calathea', true],
+      ]) {
+        at[x] = made;
+        assert.deepEqual(await tried('mouse', { action: 'click', x, y: 1, item, ...marked('delete') }, 'yes'), held ? { asked: null, told: [], done: 'NotAllowed', pressed: false } : { asked: ['delete', false], told: [], done: true, pressed: true }, label);
+      }
+      await ops.writes({ open: false });
+      // So does the extension's own question, for a button whose short label says less than its long text.
+      at[35] = node('button', long, { type: 'button', 'aria-label': 'Delete' });
+      assert.deepEqual((await tried('mouse', { action: 'click', x: 35, y: 1, item: long })).asked, ['send', true], 'a short label on a long text');
+      assert.equal((await tried('mouse', { action: 'click', x: 35, y: 1, item: 'Delete Calathea' })).done, 'NotAllowed', 'a short label on a long text, another item');
       /** Starts the deed, lets `change` move the page once it is asked, says Yes: whether it was done, and pressed. */
       const yesAfter = async (op, req, change) => {
         const from = sent.length;
@@ -4399,6 +4418,15 @@ describe('walk worker', () => {
       const hitAs = (from, to) => () => { answers['DOM.getNodeForLocation'] = (p) => (p.x === from ? { backendNodeId: to, frameId: 'main' } : hits(p)); return () => { answers['DOM.getNodeForLocation'] = hits; }; };
       assert.deepEqual(await yesAfter('mouse', { action: 'click', x: 17, y: 1 }, hitAs(17, 18)), HELD, 'the other like button in a box');
       assert.deepEqual(await yesAfter('mouse', { action: 'click', x: 17, y: 1 }, () => undefined), DONE, 'the same button in a box');
+      // A long name in no row, asked by the server: the same node renamed after the Yes is another item.
+      const longDelete = { action: 'click', x: 30, y: 1, item: long, ...marked('delete') };
+      assert.deepEqual(await yesAfter('mouse', longDelete, () => undefined), DONE, 'the same long name');
+      assert.deepEqual(await yesAfter('mouse', longDelete, () => { at[30].innerText = at[30].textContent = 'Delete all the finished to-dos from the list you share with work'; }), HELD, 'another long name');
+      // So is one whose short label stays while its long text changes: `said` alone can't tell.
+      at[35].innerText = at[35].textContent = long;
+      const shortLabel = { action: 'click', x: 35, y: 1, item: long };
+      assert.deepEqual(await yesAfter('mouse', shortLabel, () => undefined), DONE, 'the same long text under a short label');
+      assert.deepEqual(await yesAfter('mouse', shortLabel, () => { at[35].innerText = at[35].textContent = 'Delete all the finished to-dos from the list you share with work'; }), HELD, 'another long text under the same short label');
       // A row whose relative times and counts move by themselves is the same row on the same node; another node whose row
       // differs only there is another item, and so is the same node whose clock time, duration or bare number changed.
       const fern = (when) => node('li', `Fern\nwatered ${when}\n5 likes\nEdit Delete`, {}, null, false);
@@ -4838,6 +4866,34 @@ describe('walk worker', () => {
     });
   }
 
+  // Catches a page that stopped answering keeping the walk as it lets go: every later journey was refused its tab.
+  for (const [how, end] of [['the server closes it', ({ ops }) => ops.close()], ['the person presses Stop', ({ command }) => command('stop')]]) {
+    it(`lets go of a tab whose page stopped answering when ${how}, and the next journey opens`, async () => {
+      const walking = await walked();
+      const { ops, dispatch, rearm } = walking;
+      const { sendCommand, detach } = chrome.debugger;
+      const next = async () => {
+        rearm();
+        dispatch({ type: 'handoff', handoff: { persona: { name: 'Mira', role: '' }, errand: { name: '', goal: 'Look around.', doneWhen: [] }, site: 'http://localhost:3000' } });
+        return (await ops.open({ url: 'http://localhost:3000/', name: 'Mira' })).value.tabId;
+      };
+      await ops.close();
+      const stuck = await next();
+      const left = [];
+      chrome.debugger.detach = async (target) => { left.push(target.tabId); return detach?.(target); };
+      chrome.debugger.sendCommand = () => new Promise(() => {});
+      try {
+        const ended = await Promise.race([end(walking).then(() => 'ended'), new Promise((resolve) => { setTimeout(resolve, 6000, 'still holding the tab').unref(); })]);
+        chrome.debugger.sendCommand = sendCommand;
+        assert.deepEqual([ended, left], ['ended', [stuck]]);
+        assert.ok(await next());
+      } finally {
+        Object.assign(chrome.debugger, { sendCommand, detach });
+        await ops.close();
+      }
+    });
+  }
+
   // Catches a look held at a pause spinning forever once the socket went, which froze the worker.
   it('refuses a look held at a pause once the socket goes, and the worker goes on', async () => {
     const { ops, command, dispatch, rearm } = await walked();
@@ -4991,6 +5047,49 @@ describe('walk worker', () => {
       // The socket closing now ends the walk as a lost connection, unless nobody answered: the server ended it then.
       assert.deepEqual([clicks(at), current().ask, reduce(current(), { type: 'fail', reason: 'connection' }).failure.reason], [done, null, ending]);
       // As the server does once the deed settles.
+      await ops.writes({ open: false });
+    }
+  });
+
+  // Catches a pill that sends the person to the toolbar icon while the panel is open: there, a click closes it.
+  it('tells the pill of a waiting question whenever its tab\'s side panel opens or closes', async () => {
+    const { ops, command } = await ownTab();
+    const { tabId } = (await import('../extension/walks/driver.js')).walk;
+    page.seen = {};
+    const turns = async (n) => { for (let i = 0; i < n; i++) await new Promise(setImmediate); };
+    const was = answers['Runtime.evaluate'];
+    const lines = [];
+    answers['Runtime.evaluate'] = (params) => {
+      const said = /__impeccableWalkBadge\?\.set\((.*)\)$/s.exec(params.expression ?? '');
+      if (said) lines.push(JSON.parse(said[1]).inPanel);
+      return was(params);
+    };
+    const panel = (id) => {
+      const on = { message: [], disconnect: [] };
+      const port = { name: 'panel-tab', postMessage() {}, onMessage: { addListener: (fn) => on.message.push(fn) }, onDisconnect: { addListener: (fn) => on.disconnect.push(fn) } };
+      for (const listener of listeners.connect) listener(port);
+      for (const listener of on.message) listener({ tabId: id });
+      return () => { for (const listener of on.disconnect) listener(); };
+    };
+    const click = assert.rejects(ops.mouse({ action: 'click', x: 5, y: 5, ask: { kind: 'delete', what: 'Delete “Buy oat milk”' } }), { name: 'Declined' });
+    try {
+      await turns(20);
+      const [closed, open] = ['Click the Impeccable icon to answer', 'Read in panel'];
+      assert.equal(lines.at(-1), closed);
+      const closeOther = panel(tabId + 1000);
+      await turns(20);
+      assert.equal(lines.at(-1), closed, 'another tab\'s panel is not this one\'s');
+      closeOther();
+      const close = panel(tabId);
+      await turns(20);
+      assert.equal(lines.at(-1), open);
+      close();
+      await turns(20);
+      assert.equal(lines.at(-1), closed);
+    } finally {
+      answers['Runtime.evaluate'] = was;
+      await command('no');
+      await click;
       await ops.writes({ open: false });
     }
   });
@@ -6142,14 +6241,17 @@ describe('walk glow', () => {
 // Only a real Chrome lays the badge out. Catches a question that runs off a narrow page and takes No, Yes and Stop with it, and
 // a Yes taken for a question the person could not read whole.
 describe('walk badge on a narrow page', () => {
-  it('asks a question it can show whole, and leaves a longer one to the panel', async () => {
+  it('asks a question whole, wrapped on a phone, and leaves one too long for the screen to the panel', async () => {
     const { badgeInPage, badgeState } = await import('../extension/walks/badge.js');
     const { default: puppeteer } = await import('puppeteer');
     const browser = await puppeteer.launch({ headless: true, pipe: true, args: ['--host-resolver-rules=MAP * ~NOTFOUND'] });
     try {
-      const open = async (what, w = 390) => {
+      const open = async (what, w = 390, h = 844, wider = false) => {
         const page = await browser.newPage();
-        await page.setViewport({ width: w, height: 844 });
+        await page.setViewport({ width: w, height: h, isMobile: true });
+        // A phone's page, and one laid out wider than its screen (a table, a wide image): `innerWidth` is then the layout's,
+        // not the screen's.
+        await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">${wider ? '<div style="width:700px;height:10px"></div>' : ''}`);
         await page.evaluate((source) => {
           const attach = Element.prototype.attachShadow;
           const roots = [];
@@ -6163,12 +6265,15 @@ describe('walk badge on a narrow page', () => {
             const { left, right, top, bottom } = button.getBoundingClientRect();
             const box = pill().getBoundingClientRect();
             const inside = left >= box.left && top >= box.top && right <= box.right && bottom <= box.bottom;
-            return { says: button.textContent, left, right, top, bottom, on: inside && left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight };
+            // On screen: what shows, which on a phone can be narrower than the page's layout (`innerWidth`).
+            const shows = globalThis.visualViewport ?? { offsetLeft: 0, offsetTop: 0, width: innerWidth, height: innerHeight };
+            return { says: button.textContent, left, right, top, bottom, on: inside && left >= shows.offsetLeft && top >= shows.offsetTop && right <= shows.offsetLeft + shows.width && bottom <= shows.offsetTop + shows.height };
           });
           globalThis.pillBox = () => { const { left, right, top, bottom } = pill().getBoundingClientRect(); return { left, right, top, bottom }; };
         }, String(badgeInPage));
-        const ask = (width, question = what) => page.evaluate((state) => globalThis.__impeccableWalkBadge.set(state),
-          { ...badgeState({ state: 'walking', who: { name: 'Ines' }, steps: [], ask: { kind: 'delete', what: question } }), fit: { w: width, h: 844 } });
+        // `fit` is the tab's own size (badge.js push), a desktop window's on a phone journey, never the phone's.
+        const ask = (width, question = what, panelOpen = false) => page.evaluate((state) => globalThis.__impeccableWalkBadge.set(state),
+          { ...badgeState({ state: 'walking', who: { name: 'Ines' }, steps: [], ask: { kind: 'delete', what: question } }, panelOpen), fit: { w: width, h: 1180 } });
         await ask(w);
         const where = () => page.evaluate(() => globalThis.where());
         const press = async (box) => { await page.mouse.click((box.left + box.right) / 2, (box.top + box.bottom) / 2); return page.evaluate(() => globalThis.pressed); };
@@ -6196,22 +6301,55 @@ describe('walk badge on a narrow page', () => {
       assert.deepEqual(await whole.press(at[2]), ['no', 'yes', 'stop']);
       await whole.page.close();
 
-      for (const what of ['Delete the to-do “Buy oat milk and bread”', 'Place the order '.repeat(12), 'x'.repeat(200)]) {
-        const long = await open(what);
-        const [stop, ...others] = await long.where();
-        assert.deepEqual([stop.on, others], [true, []], `only Stop is offered: ${what}`);
-        assert.ok(!(await long.says()).includes(what.slice(0, 6)), 'no part of a question it cannot show whole');
-        await new Promise((resolve) => { setTimeout(resolve, 800); });
-        const box = await long.page.evaluate(() => globalThis.pillBox());
-        for (let x = box.left + 4; x < stop.left; x += 12) await long.press({ left: x, right: x, top: box.top, bottom: box.bottom });
-        for (const key of ['Tab', 'Enter', 'Space']) await long.page.keyboard.press(key);
-        assert.ok(!(await long.page.evaluate(() => globalThis.pressed)).some((word) => word !== 'stop'), 'nothing on it is a Yes');
+      // Too wide for one line on a phone: it wraps, the question whole and No, Yes and Stop on screen, and a Yes counts
+      // (on a phone journey Yes ran off the right edge, past reach). Down to 320, and on a page laid out wider
+      // than the screen.
+      for (const [what, w, wider] of [['Delete the to-do “Buy oat milk and bread”', 390], ['Place the order '.repeat(12), 390], ['x'.repeat(200), 390], ['Delete the to-do “Buy oat milk and bread”', 320], ['Delete the to-do “Buy oat milk and bread”', 390, true]]) {
+        const long = await open(what, w, 844, wider);
+        const on = await long.where();
+        assert.deepEqual(on.map(({ says, on: shown }) => [says, shown]), [['No', true], ['Yes', true], ['Stop', true]], `${w}${wider ? ' wider' : ''}: ${what}`);
+        assert.ok((await long.says()).replace(/\s+/g, '').includes(what.replace(/\s+/g, '')), 'the question whole');
+        assert.deepEqual(await long.pressYes(), ['yes']);
         await long.page.close();
       }
 
+      // A short question puts the badge by the right edge; the next, longer one that fits wrapped is measured from the left
+      // edge, never in the narrow width the last one left it, so it keeps its Yes (Greptile on this PR).
+      const after = await open('Pay $12', 320);
+      await after.ask(1180, 'Delete the to-do “Buy oat milk and bread”');
+      // Wrapped, it takes the whole room the screen gives (its width less 32), never the narrower width the last one left it.
+      const wrapped = await after.page.evaluate(() => globalThis.pillBox());
+      assert.equal(Math.round(wrapped.right - wrapped.left), 320 - 32, 'a wrapped question takes the whole room');
+      assert.deepEqual((await after.where()).map(({ says, on: shown }) => [says, shown]), [['No', true], ['Yes', true], ['Stop', true]], 'a longer question after a short one');
+      assert.deepEqual(await after.pressYes(), ['yes']);
+      await after.page.close();
+
+      // Too long for the screen even wrapped: only Stop, and none of the question, so nothing on it is a Yes.
+      const tooLong = 'Delete the to-do “Buy oat milk and bread” '.repeat(40);
+      // It says how to reach the panel only while that is closed, and Stop keeps its place beside either line.
+      for (const w of [280, 320, 390]) {
+        const told = await open(tooLong, w, 480);
+        for (const [panelOpen, line] of [[false, 'Click the Impeccable icon to answer'], [true, 'Read in panel']]) {
+          await told.ask(w, undefined, panelOpen);
+          assert.ok((await told.says()).includes(line), line);
+          assert.deepEqual((await told.where()).map(({ says, on }) => [says, on]), [['Stop', true]], `${line} at ${w}`);
+        }
+        await told.page.close();
+      }
+      const long = await open(tooLong, 320, 480);
+      const [stop, ...others] = await long.where();
+      assert.deepEqual([stop.on, others], [true, []], 'only Stop is offered');
+      assert.ok(!(await long.says()).includes(tooLong.slice(0, 6)), 'no part of a question it cannot show whole');
+      await new Promise((resolve) => { setTimeout(resolve, 800); });
+      const box = await long.page.evaluate(() => globalThis.pillBox());
+      for (let x = box.left + 4; x < stop.left; x += 12) await long.press({ left: x, right: x, top: box.top, bottom: box.bottom });
+      for (const key of ['Tab', 'Enter', 'Space']) await long.page.keyboard.press(key);
+      assert.ok(!(await long.page.evaluate(() => globalThis.pressed)).some((word) => word !== 'stop'), 'nothing on it is a Yes');
+      await long.page.close();
+
       // Room for it later: still the panel's. The next question is asked here again.
-      const grown = await open('Delete the to-do “Buy oat milk and bread”');
-      await grown.page.setViewport({ width: 900, height: 844 });
+      const grown = await open(tooLong, 320, 480);
+      await grown.page.setViewport({ width: 900, height: 844, isMobile: true });
       await grown.ask(900);
       assert.deepEqual((await grown.where()).map(({ says }) => says), ['Stop']);
       await grown.ask(900, 'Delete the to-do “Water the plants”');

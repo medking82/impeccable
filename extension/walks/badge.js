@@ -17,6 +17,7 @@ import { hooks, send, walk } from './driver.js';
 import { atAPoint } from './page-helpers.js';
 import { COPY } from './panel/copy.js';
 import { current, onView } from './store.js';
+import { panelIsOpen, whenPanelChanges } from './toolbar.js';
 import { ON_TAB } from './view.js';
 
 const WORLD = 'impeccable-walk-badge';
@@ -46,6 +47,12 @@ export function badgeInPage(binding, lifeMs, glowLifeMs) {
     .pill:not([data-signin="yes"]) > * { flex: none; }
     .pill:not([data-signin="yes"]) > :is(.title, .sub) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.35; }
     .pill:not([data-signin="yes"]) > .sub { flex-shrink: 1000000; }
+    /* A question too wide for one line on the screen (a phone's) wraps whole: the title by the dot, the question under it,
+       and No, Yes and Stop on a row of their own, every word and button on screen. */
+    .pill[data-wrap="yes"]:not([data-signin="yes"]) { width: auto; height: auto; flex-wrap: wrap; justify-content: flex-end; white-space: normal; row-gap: 8px; padding: 10px 10px 10px 12px; border-radius: 14px; }
+    .pill[data-wrap="yes"]:not([data-signin="yes"]) > .title { flex: 1 1 0; }
+    .pill[data-wrap="yes"]:not([data-signin="yes"]) > .sub { flex: 1 1 100%; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+    .pill[data-wrap="yes"]:not([data-signin="yes"]) button { min-height: 32px; line-height: 32px; padding: 0 14px; }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: oklch(84% 0.19 80.46); box-shadow: 0 0 0 1px oklch(13% 0 0 / 0.12), 0 0 4px oklch(84% 0.19 80 / 0.6); }
     .pill[data-state="paused"] .dot, .pill[data-state="takeover"] .dot { background: oklch(70% 0.12 188); box-shadow: 0 0 0 1px oklch(13% 0 0 / 0.12); }
     .pill[data-signin="yes"] .dot { width: 9px; height: 9px; background: oklch(84% 0.19 80.46); box-shadow: 0 0 0 2px oklch(84% 0.19 80.46 / 0.3); }
@@ -157,23 +164,41 @@ export function badgeInPage(binding, lifeMs, glowLifeMs) {
   const place = () => {
     // The walk lays the page out at its own size, which can be larger than the window: keep to the part on screen.
     if (!fit || !host.isConnected) return;
-    const vw = Math.min(fit.w, innerWidth);
-    const vh = Math.min(fit.h, innerHeight);
-    // Nobody says yes to a question they can't read whole: one too long for the page is the side panel's to ask, from then
-    // on. One asked here is never cut short: should it grow, it runs off the screen, and a Yes no longer counts (`seen`).
+    // Only what shows: on a phone the page can lay out wider than the screen (content wider than it), and `innerWidth`
+    // is that layout's width, so a badge placed by it ran off the right edge with its Yes.
+    const view = globalThis.visualViewport;
+    const vw = Math.min(fit.w, innerWidth, view ? view.width : innerWidth);
+    const vh = Math.min(fit.h, innerHeight, view ? view.height : innerHeight);
+    const [ox, oy] = view ? [view.offsetLeft, view.offsetTop] : [0, 0];
+    // Nobody says yes to a question they can't read whole. One too wide for a line wraps, every word and button on
+    // screen; only one too long for the screen even then is the side panel's to ask, from then on. One asked here is
+    // never cut short: should it grow, it runs off the screen, and a Yes no longer counts (`seen`).
     const room = vw - 32;
-    pill.style.maxWidth = pill.dataset.signin === 'yes' ? '' : go === 'yes' ? 'none' : `${room}px`;
-    say(false);
-    if (go !== 'yes') tooLong = null;
-    else if (pill.getBoundingClientRect().width > room) tooLong = said.sub;
-    if (tooLong !== null && tooLong === said.sub) say(true);
-    const box = pill.getBoundingClientRect();
-    spot = pill.dataset.signin === 'yes'
-      ? { left: Math.max(8, Math.round((vw - box.width) / 2)), top: 18 }
-      : { left: Math.max(8, vw - box.width - 16), top: Math.max(8, vh - box.height - 16) };
+    // Measured from the left edge: a host still where the last question put it (near the right) lays its pill out in only
+    // the width left of it, so a question that fits would measure wrapped and taller, and could lose its Yes to the panel.
     host.style.transform = 'none';
     host.style.right = 'auto';
     host.style.bottom = 'auto';
+    host.style.left = '0px';
+    host.style.top = '0px';
+    pill.dataset.wrap = 'no';
+    pill.style.maxWidth = pill.dataset.signin === 'yes' ? '' : go === 'yes' ? 'none' : `${room}px`;
+    say(false);
+    if (go !== 'yes') tooLong = null;
+    else if (pill.getBoundingClientRect().width > room) {
+      pill.dataset.wrap = 'yes';
+      pill.style.maxWidth = `${room}px`;
+      if (pill.getBoundingClientRect().height > vh - 32) tooLong = said.sub;
+    }
+    if (tooLong !== null && tooLong === said.sub) {
+      pill.dataset.wrap = 'no';
+      say(true);
+      pill.style.maxWidth = `${vw - 12}px`;
+    }
+    const box = pill.getBoundingClientRect();
+    spot = pill.dataset.signin === 'yes'
+      ? { left: ox + Math.max(8, Math.round((vw - box.width) / 2)), top: oy + 18 }
+      : { left: ox + Math.max(8, vw - box.width - 16), top: oy + Math.max(8, vh - box.height - 16) };
     host.style.left = `${spot.left}px`;
     host.style.top = `${spot.top}px`;
   };
@@ -182,6 +207,11 @@ export function badgeInPage(binding, lifeMs, glowLifeMs) {
     document.documentElement.append(glowHost, host);
     place();
   };
+  // What shows can change under it (a phone's size set after it, a zoom, a scroll of a page wider than the screen): it
+  // keeps to what shows.
+  const replace = () => place();
+  globalThis.visualViewport?.addEventListener('resize', replace);
+  globalThis.visualViewport?.addEventListener('scroll', replace);
   // Nobody has said the walk is still on: it is over, however it ended, and this goes with it.
   const timer = setInterval(() => { if (expires && Date.now() > expires) api.remove(); else showGlow(); }, 250);
   const api = {
@@ -215,19 +245,19 @@ export function badgeInPage(binding, lifeMs, glowLifeMs) {
     beat() { expires = Date.now() + lifeMs; if (glowing) glowing = Date.now() + glowLifeMs; },
     veil(on) { veiled = on; host.style.visibility = on ? 'hidden' : ''; showGlow(); },
     // A badge that went is gone from its world too: one put there again starts afresh.
-    remove() { gone = true; clearInterval(timer); watch?.disconnect(); host.remove(); glowHost.remove(); if (globalThis.__impeccableWalkBadge === api) delete globalThis.__impeccableWalkBadge; },
+    remove() { gone = true; clearInterval(timer); watch?.disconnect(); globalThis.visualViewport?.removeEventListener('resize', replace); globalThis.visualViewport?.removeEventListener('scroll', replace); host.remove(); glowHost.remove(); if (globalThis.__impeccableWalkBadge === api) delete globalThis.__impeccableWalkBadge; },
   };
   globalThis.__impeccableWalkBadge = api;
 }
 
-/** What the badge says for a view. */
-export function badgeState(view) {
+/** What the badge says for a view. A question too long for it is the side panel's: `panelOpen` says whether that is there to read. */
+export function badgeState(view, panelOpen = false) {
   const name = view.who?.name ?? '';
   const step = view.steps.at(-1)?.n ?? 0;
   if (view.ask?.kind === 'site') return { state: 'asking', step, title: COPY.ask.site(name, view.ask.what), sub: '', resume: '', no: COPY.ask.notNow, stop: COPY.badge.stop, glow: true };
   if (view.ask) {
     const what = view.ask.kind === 'go' ? COPY.ask.go(name, view.ask.what) : view.ask.what;
-    return { state: 'asking', step, title: COPY.ask.title, sub: what, inPanel: COPY.badge.inPanel, resume: COPY.ask.yes, go: 'yes', no: COPY.ask.no, stop: COPY.badge.stop, glow: true };
+    return { state: 'asking', step, title: COPY.ask.title, sub: what, inPanel: panelOpen ? COPY.badge.inPanel : COPY.badge.openPanel, resume: COPY.ask.yes, go: 'yes', no: COPY.ask.no, stop: COPY.badge.stop, glow: true };
   }
   const isSignIn = view.state === 'paused' && view.held === 'sign-in';
   const title = isSignIn ? COPY.badge.signIn(name) : view.state === 'paused' ? COPY.badge.paused(name) : view.state === 'takeover' ? COPY.badge.yours : COPY.badge.here(name);
@@ -259,7 +289,7 @@ async function push() {
   if (!badge || !ON_TAB.includes(current().state)) return;
   const tab = await chrome.tabs.get(badge.tabId).catch(() => null);
   // Said with every state, so a document that begins mid-film starts out hidden too.
-  await call(`set(${JSON.stringify({ ...badgeState(current()), hidden: hidden(), ...(tab?.width ? { fit: { w: tab.width, h: tab.height } } : {}) })})`);
+  await call(`set(${JSON.stringify({ ...badgeState(current(), panelIsOpen(badge?.tabId)), hidden: hidden(), ...(tab?.width ? { fit: { w: tab.width, h: tab.height } } : {}) })})`);
 }
 
 // `again`: the debugger came back to the tab (driver.js `rearm`), whose document is already there.
@@ -298,6 +328,7 @@ const drop = () => {
 hooks.closing.push(async () => { await call('remove()'); });
 hooks.closed.push(drop);
 onView(() => { void push(); });
+whenPanelChanges(() => { void push(); });
 
 /** The page helpers that find what lies at a point: the badge, over the page's corner, must never be what they find. */
 const AT_A_POINT = new Set(atAPoint);
