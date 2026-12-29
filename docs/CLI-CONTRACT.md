@@ -3594,7 +3594,27 @@ account Settings, synced via `/cli/v1/sharing`). Non-terminal (agent), `--quiet`
 `--json`, `--github`, hook, and CI runs never prompt and never choose consent on
 their own; before uploading (outside CI and telemetry opt-outs), the CLI pulls
 the person's own authenticated Settings from `GET /cli/v1/sharing` so turning a
-kind on or off in Settings takes effect on the next run.
+kind on or off in Settings takes effect on the next run. A reply older than the
+revision this machine holds is ignored; one at that same numeric `rev` (a reply
+carrying only an equal `updatedAt` is ignored too) applies only
+the kinds this machine has never recorded a choice for (a file written by a
+build that predates a kind), so a kind on in Settings is never stuck off. A
+kind kept off by a fail-closed rule (screenshots an older build turned on by
+itself, or design turned off in a legacy `health.json`) counts as recorded: only
+a newer revision or a fresh choice turns it on. The file keeps such kinds in
+`heldOff` until then, so the hold survives later writes; they stay undecided.
+A machine that holds only an `updatedAt` (no `rev` yet) takes a reply with a
+`rev` only when its `updatedAt` is not older (an equal time is taken, and from
+then on the file orders by `rev`), both compared as
+canonical UTC instants (`YYYY-MM-DDTHH:MM:SS[.fraction]Z`, as the service
+writes them); any other form never counts as newer or equal. Every `updatedAt` ordering
+(a reply carrying only `updatedAt`, and the one a confirmation records) uses the
+same comparison, so a reply with a non-canonical `updatedAt` and no `rev` is
+ignored. A choice made on this
+machine stays pending (`pendingPush`), and no Settings reply overwrites it,
+until `POST /cli/v1/sharing` answers with `version` 1 and a numeric `rev` no
+older than the one held; any other success reply (a proxy's `{}`, an error
+page) leaves it pending.
 
 After a full `detect` of a git work tree's top, this sync requires the `design`
 kind on (or undecided at an interactive non-quiet scan of a repo containing
@@ -3733,7 +3753,7 @@ Within a single 30-second budget it loads the page once at desktop 1440×900
 and once at phone 390×844, hides consent banners and overlays as the URL scan
 does, scrolls through it a window at a time (2.5 s at most) so what loads on
 scroll is there, and takes a full-page JPEG at quality 80, at most 20000 px
-tall. A capture over 300,000 bytes is re-encoded at 60, then 40, then cut
+tall. A capture over 1,000,000 bytes is re-encoded at 60, then 40, then cut
 from the bottom (to seven tenths at a time, never below the viewport height)
 until it fits; the height sent is the height kept. When the full-page capture
 fails or never fits, the first screen is taken instead, as a viewport JPEG

@@ -143,6 +143,7 @@ struct Stored {
     server_rev: Option<u64>,
     server_updated_at: Option<String>,
     pending_push: Vec<Kind>,
+    held_off: Vec<Kind>,
 }
 
 fn read_raw(account: &Account) -> Option<Stored> {
@@ -179,6 +180,7 @@ fn read_raw(account: &Account) -> Option<Stored> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let pending_push = read_kinds("pendingPush");
+    let held_off = read_kinds("heldOff");
     Some(Stored {
         subject,
         on,
@@ -189,6 +191,7 @@ fn read_raw(account: &Account) -> Option<Stored> {
         server_rev,
         server_updated_at,
         pending_push,
+        held_off,
     })
 }
 
@@ -384,6 +387,11 @@ struct StoredMeta {
     server_rev: Option<u64>,
     server_updated_at: Option<String>,
     pending_push: Vec<Kind>,
+    /// Kinds a fail-closed rule (`screenshotsMigrated`, a legacy `health.json` opt-out) keeps off,
+    /// including ones an earlier write already carried over as `heldOff`. They stay undecided, but
+    /// a reply at the same rev never counts them as never recorded. Saved as `heldOff` until the
+    /// edit turns them on or declines them.
+    vetoed: Vec<Kind>,
 }
 
 /// Persist `uploads.json` stamped exclusively with the caller-supplied, already-verified `subject`.
@@ -434,6 +442,14 @@ fn save_with_meta(
     }
     if !pending_ids.is_empty() {
         doc["pendingPush"] = json!(pending_ids);
+    }
+    let held_ids: Vec<&str> = Kind::ALL
+        .into_iter()
+        .filter(|k| meta.vetoed.contains(k) && !kinds.contains(k) && !declined.contains(k))
+        .map(Kind::id)
+        .collect();
+    if !held_ids.is_empty() {
+        doc["heldOff"] = json!(held_ids);
     }
     crate::store::write_private(&path(account), doc.to_string().as_bytes())
 }
@@ -687,8 +703,24 @@ fn change_within_for_subject(
                 server_rev: stored.server_rev,
                 server_updated_at: stored.server_updated_at.clone(),
                 pending_push: stored.pending_push.clone(),
+                vetoed: Vec::new(),
             };
-            (effective_on(account, stored), declined, meta)
+            let raw_on = stored.on.clone();
+            let held_off = stored.held_off.clone();
+            let legacy_design_off =
+                !stored.health_migrated && legacy_health_design_off(&account.home);
+            let now = effective_on(account, stored);
+            let mut vetoed: Vec<Kind> = raw_on.into_iter().filter(|k| !now.contains(k)).collect();
+            if legacy_design_off && !vetoed.contains(&Kind::Design) {
+                vetoed.push(Kind::Design);
+            }
+            for k in held_off {
+                if !vetoed.contains(&k) {
+                    vetoed.push(k);
+                }
+            }
+            let meta = StoredMeta { vetoed, ..meta };
+            (now, declined, meta)
         }
         None => (Vec::new(), Vec::new(), StoredMeta::default()),
     };
@@ -1014,7 +1046,15 @@ fn mark_pushed(
     deadline: Option<Instant>,
     reply: &Value,
 ) -> Result<(), String> {
-    let reply_rev = reply.get("rev").and_then(Value::as_u64);
+    // Only the service's own confirmation clears a pending choice: version 1 with a numeric
+    // `rev`, which every reply to `POST /cli/v1/sharing` carries. A proxy's `200 {}` or an error
+    // page keeps the choice pending, so a delayed older GET still cannot overwrite it.
+    if reply["version"] != 1 {
+        return Ok(());
+    }
+    let Some(reply_rev) = reply.get("rev").and_then(Value::as_u64) else {
+        return Ok(());
+    };
     let reply_updated_at = reply
         .get("updatedAt")
         .and_then(Value::as_str)
@@ -1034,15 +1074,19 @@ fn mark_pushed(
             if !meta.pending_push.contains(&kind) {
                 return Ok(None);
             }
+            // A confirmation older than the rev this file holds is not this write's.
+            if meta.server_rev.is_some_and(|prev| reply_rev < prev) {
+                return Ok(None);
+            }
             meta.pending_push.retain(|k| *k != kind);
             if meta.pending_push.is_empty() {
-                if let Some(rev) = reply_rev {
-                    if meta.server_rev.is_none_or(|prev| rev > prev) {
-                        meta.server_rev = Some(rev);
-                    }
+                if meta.server_rev.is_none_or(|prev| reply_rev > prev) {
+                    meta.server_rev = Some(reply_rev);
                 }
                 if let Some(ref at) = reply_updated_at {
-                    if meta.server_updated_at.as_deref().is_none_or(|prev| at.as_str() > prev) {
+                    if utc_key(at).is_some()
+                        && meta.server_updated_at.as_deref().is_none_or(|prev| strictly_later(Some(at), prev))
+                    {
                         meta.server_updated_at = Some(at.clone());
                     }
                 }
@@ -1136,6 +1180,7 @@ pub fn sync_from_server_for_upload(
                     server_rev: stored.server_rev,
                     server_updated_at: stored.server_updated_at,
                     pending_push: Vec::new(),
+                    held_off: Vec::new(),
                 });
                 for kind in stored.pending_push {
                     push_kind_with_token(
@@ -1160,6 +1205,65 @@ pub fn sync_from_server_for_upload(
         return;
     };
     let _ = apply_server_sharing(account, &expected, start_local_rev, Some(deadline), &v);
+}
+
+/// A canonical UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fraction]Z`, as the service's
+/// `toISOString()` writes) as a comparable key: the date and time, then the fraction padded to
+/// nanoseconds. Anything else (an offset, a missing `Z`, stray text) is None.
+fn utc_key(s: &str) -> Option<(&str, u32)> {
+    let b = s.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r.clone()).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let shape = b.len() >= 20
+        && digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && b[10] == b'T'
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19);
+    if !shape || b[b.len() - 1] != b'Z' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| s[r].parse::<u32>().unwrap_or(u32::MAX);
+    let in_range = (1..=12).contains(&num(5..7))
+        && (1..=31).contains(&num(8..10))
+        && num(11..13) < 24
+        && num(14..16) < 60
+        && num(17..19) < 61;
+    if !in_range {
+        return None;
+    }
+    let frac = &s[19..s.len() - 1];
+    let nanos = match frac.strip_prefix('.') {
+        None if frac.is_empty() => 0,
+        Some(d) if (1..=9).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()) => {
+            format!("{d:0<9}").parse().ok()?
+        }
+        _ => return None,
+    };
+    Some((&s[..19], nanos))
+}
+
+/// Whether `at` is a canonical UTC timestamp strictly later than `prev`. Fails closed: a missing
+/// or non-canonical `at`, or a `prev` that is not canonical, is never later.
+fn strictly_later(at: Option<&str>, prev: &str) -> bool {
+    match (at.and_then(utc_key), utc_key(prev)) {
+        (Some(a), Some(p)) => a > p,
+        _ => false,
+    }
+}
+
+/// Whether `at` is a canonical UTC timestamp no earlier than `prev`. Fails closed like
+/// [`strictly_later`].
+fn not_earlier(at: Option<&str>, prev: &str) -> bool {
+    match (at.and_then(utc_key), utc_key(prev)) {
+        (Some(a), Some(p)) => a >= p,
+        _ => false,
+    }
 }
 
 fn apply_server_sharing(
@@ -1212,24 +1316,61 @@ fn apply_server_sharing(
             {
                 return Ok(None);
             }
-            if let Some(rev) = incoming_rev {
-                if meta.server_rev.is_some_and(|prev| rev <= prev) {
-                    return Ok(None);
-                }
-                if meta.pending_push.is_empty() {
-                    meta.server_rev = Some(rev);
+            // A reply at the very rev this file already holds can still name a kind the file has
+            // no choice for at all, written by a build that predates the kind. Settings changes
+            // only by moving the rev, so that kind's value is the person's current choice: apply
+            // it, and leave every kind the file already decided alone. Older replies stay ignored.
+            let same = if let Some(rev) = incoming_rev {
+                match meta.server_rev {
+                    Some(prev) if rev < prev => return Ok(None),
+                    Some(prev) if rev == prev => true,
+                    // A file ordered only by `updatedAt` (no `rev` yet) cannot place a numeric rev
+                    // against what it holds, so the reply must not be older by time. An equal time
+                    // is taken: the file then holds the rev, and every later reply orders by it.
+                    None if meta.server_updated_at.as_deref().is_some_and(|prev| {
+                        !not_earlier(incoming_updated_at.as_deref(), prev)
+                    }) =>
+                    {
+                        return Ok(None)
+                    }
+                    _ => {
+                        if meta.pending_push.is_empty() {
+                            meta.server_rev = Some(rev);
+                        }
+                        false
+                    }
                 }
             } else if let Some(ref at) = incoming_updated_at {
-                if meta.server_updated_at.as_deref().is_some_and(|prev| at.as_str() <= prev) {
+                // A timestamp is not a revision: two Settings states can share one, so an equal
+                // `updatedAt` stays ignored, as an older one is. Only a numeric `rev` fills. A
+                // timestamp that is not canonical UTC cannot be ordered, so it is ignored too.
+                let newer = match meta.server_updated_at.as_deref() {
+                    Some(prev) => strictly_later(Some(at), prev),
+                    None => utc_key(at).is_some(),
+                };
+                if !newer {
                     return Ok(None);
                 }
-            }
-            if meta.pending_push.is_empty() {
+                false
+            } else {
+                false
+            };
+            if !same && meta.pending_push.is_empty() {
                 if let Some(at) = incoming_updated_at.clone() {
                     meta.server_updated_at = Some(at);
                 }
             }
-            for &(kind, enabled) in &updates {
+            // A kind a fail-closed rule keeps off was recorded, even though it is not on now:
+            // only a fresh choice or a newer rev may turn it on.
+            let unknown = |kind: Kind| {
+                !now.contains(&kind) && !declined.contains(&kind) && !meta.vetoed.contains(&kind)
+            };
+            let apply: Vec<(Kind, bool)> =
+                updates.iter().copied().filter(|&(kind, _)| !same || unknown(kind)).collect();
+            if apply.is_empty() {
+                return Ok(None);
+            }
+            for &(kind, enabled) in &apply {
                 if meta.pending_push.contains(&kind) {
                     continue;
                 }
@@ -1609,6 +1750,257 @@ mod tests {
     }
 
     #[test]
+    fn same_revision_fills_only_kinds_the_file_never_recorded() {
+        let (dir, env) = home();
+        let account = Account::from_env(&env).unwrap();
+        seed_signed_in(&account, 5);
+
+        // A build that did not know `screenshots` recorded rev 5 with critiques on and design off.
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "rev": 5, "sharing": { "critiques": true, "design": false } }),
+        )
+        .unwrap();
+        assert_eq!(on(&account), vec![Kind::Critiques]);
+        assert!(is_undecided(&account, Kind::Screenshots));
+
+        // The same rev 5 also names screenshots on: Settings could only have it at rev 5 already,
+        // so it applies, while the kinds the file decided stay as they are.
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({
+                "version": 1,
+                "rev": 5,
+                "sharing": { "critiques": false, "design": true, "screenshots": true }
+            }),
+        )
+        .unwrap();
+        assert!(on(&account).contains(&Kind::Screenshots));
+        assert!(on(&account).contains(&Kind::Critiques), "a decided kind is not rewritten at the same rev");
+        assert!(is_declined(&account, Kind::Design));
+        assert_eq!(read_raw(&account).unwrap().server_rev, Some(5));
+
+        // An older rev still changes nothing, even for a kind the file never recorded.
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "rev": 4, "sharing": { "prototypes": true } }),
+        )
+        .unwrap();
+        assert!(is_undecided(&account, Kind::Prototypes));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_revision_never_turns_on_a_kind_a_fail_closed_rule_keeps_off() {
+        let (dir, env) = home();
+        let account = Account::from_env(&env).unwrap();
+        seed_signed_in(&account, 5);
+        let imp_home = dir.join(".impeccable");
+        std::fs::create_dir_all(&imp_home).unwrap();
+        std::fs::write(imp_home.join("health.json"), br#"{"design":false}"#).unwrap();
+
+        // An older build turned screenshots on by itself and marked it migrated; a legacy
+        // health.json turned design off. Neither is on now, and a reply at the same rev must not
+        // turn them on, whether or not the file lists design.
+        for listed in [r#""critiques","screenshots","design""#, r#""critiques","screenshots""#] {
+            let file = format!(
+                r#"{{"subject":"user-1","on":[{listed}],"screenshotsMigrated":true,"serverRev":5}}"#
+            );
+            crate::store::write_private(&path(&account), file.as_bytes()).unwrap();
+            assert_eq!(on(&account), vec![Kind::Critiques]);
+            apply_server_sharing(
+                &account,
+                &id(5, "user-1"),
+                0,
+                None,
+                &json!({
+                    "version": 1,
+                    "rev": 5,
+                    "sharing": { "critiques": true, "screenshots": true, "design": true }
+                }),
+            )
+            .unwrap();
+            assert_eq!(on(&account), vec![Kind::Critiques], "files listed {listed}");
+        }
+
+        // The hold outlives the next write: a local choice on another kind, then a same-rev
+        // reply, still leaves screenshots and design off (and screenshots still undecided).
+        for listed in [r#""critiques","screenshots","design""#, r#""critiques","screenshots""#] {
+            let file = format!(
+                r#"{{"subject":"user-1","on":[{listed}],"screenshotsMigrated":true,"serverRev":5}}"#
+            );
+            crate::store::write_private(&path(&account), file.as_bytes()).unwrap();
+            set_choice(&account, Kind::Prototypes, true).unwrap();
+            let saved = std::fs::read_to_string(path(&account)).unwrap();
+            assert!(!saved.contains("screenshotsMigrated"), "{saved}");
+            for _ in 0..2 {
+                apply_server_sharing(
+                    &account,
+                    &id(5, "user-1"),
+                    read_raw(&account).unwrap().local_rev,
+                    None,
+                    &json!({
+                        "version": 1,
+                        "rev": 5,
+                        "sharing": { "screenshots": true, "design": true, "critiques": true }
+                    }),
+                )
+                .unwrap();
+            }
+            let now = on(&account);
+            assert!(!now.contains(&Kind::Screenshots), "files listed {listed}: {now:?}");
+            assert!(!now.contains(&Kind::Design), "files listed {listed}: {now:?}");
+            assert!(is_undecided(&account, Kind::Screenshots));
+        }
+
+        // A newer rev is a fresh server-side choice and still applies.
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            read_raw(&account).unwrap().local_rev,
+            None,
+            &json!({ "version": 1, "rev": 6, "sharing": { "screenshots": true } }),
+        )
+        .unwrap();
+        assert!(on(&account).contains(&Kind::Screenshots));
+        assert_eq!(read_raw(&account).unwrap().held_off, vec![Kind::Design], "a newer rev clears only the kinds it names");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_timestamp_only_reply_is_ordered_as_a_utc_instant() {
+        let (dir, env) = home();
+        let account = Account::from_env(&env).unwrap();
+        seed_signed_in(&account, 5);
+        crate::store::write_private(
+            &path(&account),
+            br#"{"subject":"user-1","on":["critiques"],"declined":["screenshots"],"healthMigrated":true,"serverUpdatedAt":"2026-12-29T12:00:00Z"}"#,
+        )
+        .unwrap();
+        // 12:30+01:00 is 11:30 UTC, older than the file: it sorts later as text but must not apply.
+        for at in ["2026-12-29T12:30:00+01:00", "2026-12-29T12:00:00.000Z", "garbage"] {
+            apply_server_sharing(
+                &account,
+                &id(5, "user-1"),
+                0,
+                None,
+                &json!({ "version": 1, "updatedAt": at, "sharing": { "screenshots": true } }),
+            )
+            .unwrap();
+            assert!(is_declined(&account, Kind::Screenshots), "{at} must not apply");
+        }
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "updatedAt": "2026-12-29T12:00:00.001Z", "sharing": { "screenshots": true } }),
+        )
+        .unwrap();
+        assert!(on(&account).contains(&Kind::Screenshots));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_equal_timestamp_without_a_rev_never_fills_a_kind() {
+        let (dir, env) = home();
+        let account = Account::from_env(&env).unwrap();
+        seed_signed_in(&account, 5);
+        let at = "2026-12-29T10:00:00Z";
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "updatedAt": at, "sharing": { "critiques": true } }),
+        )
+        .unwrap();
+        assert_eq!(on(&account), vec![Kind::Critiques]);
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "updatedAt": at, "sharing": { "screenshots": true } }),
+        )
+        .unwrap();
+        assert!(is_undecided(&account, Kind::Screenshots));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utc_timestamps_compare_by_instant_and_anything_else_is_never_later() {
+        let at = |a: &str, p: &str| strictly_later(Some(a), p);
+        assert!(at("2026-12-29T12:00:00.500Z", "2026-12-29T12:00:00Z"));
+        assert!(!at("2026-12-29T12:00:00Z", "2026-12-29T12:00:00.500Z"));
+        assert!(at("2026-12-29T12:00:00.1Z", "2026-12-29T12:00:00.099Z"));
+        assert!(!at("2026-12-29T12:00:00.000Z", "2026-12-29T12:00:00Z"));
+        assert!(!at("2026-12-29T13:00:00+01:00", "2026-12-29T11:00:00Z"));
+        assert!(!at("2026-12-29T13:00:00Z", "2026-12-29 11:00:00"));
+        assert!(!at("2026-12-29T13:00:00.Z", "2026-12-29T11:00:00Z"));
+        assert!(!at("2026-99-99T99:99:99Z", "2026-12-29T11:00:00Z"));
+        assert!(!at("2026-12-29T24:00:00Z", "2026-12-29T11:00:00Z"));
+        assert!(!strictly_later(None, "2026-12-29T11:00:00Z"));
+    }
+
+    #[test]
+    fn a_rev_reply_to_a_file_ordered_only_by_time_must_not_be_older_by_time() {
+        let (dir, env) = home();
+        let account = Account::from_env(&env).unwrap();
+        seed_signed_in(&account, 5);
+        // A file an earlier exchange ordered only by `updatedAt`, with screenshots turned off.
+        crate::store::write_private(
+            &path(&account),
+            br#"{"subject":"user-1","on":["critiques"],"declined":["screenshots"],"healthMigrated":true,"serverUpdatedAt":"2026-12-29T12:00:00Z"}"#,
+        )
+        .unwrap();
+        let stale = |reply: Value| {
+            apply_server_sharing(&account, &id(5, "user-1"), 0, None, &reply).unwrap();
+            assert!(is_declined(&account, Kind::Screenshots), "{reply} must not apply");
+            assert_eq!(read_raw(&account).unwrap().server_rev, None);
+        };
+        stale(json!({ "version": 1, "rev": 1, "sharing": { "screenshots": true } }));
+        stale(json!({ "version": 1, "rev": 1, "updatedAt": "2026-12-29T11:00:00Z", "sharing": { "screenshots": true } }));
+        stale(json!({ "version": 1, "rev": 1, "updatedAt": "2026-12-29T11:59:59.999Z", "sharing": { "screenshots": true } }));
+        // Later in fact but not canonical UTC: fails closed rather than trusting string order.
+        stale(json!({ "version": 1, "rev": 1, "updatedAt": "2026-12-29T05:00:01-07:00", "sharing": { "screenshots": true } }));
+
+        // Not older by time (here the same instant, as a second write within one millisecond
+        // would give): it applies, and from then on the file is ordered by rev.
+        apply_server_sharing(
+            &account,
+            &id(5, "user-1"),
+            0,
+            None,
+            &json!({ "version": 1, "rev": 4, "updatedAt": "2026-12-29T12:00:00.000Z", "sharing": { "screenshots": true } }),
+        )
+        .unwrap();
+        assert!(on(&account).contains(&Kind::Screenshots));
+        assert_eq!(read_raw(&account).unwrap().server_rev, Some(4));
+
+        // A confirmation older than the rev the file now holds is not this write's: still pending.
+        let pushed = set_choice_for_identity(&account, &id(5, "user-1"), Kind::Screenshots, false).unwrap();
+        let ack = |rev: u64| {
+            mark_pushed(&account, &id(5, "user-1"), Kind::Screenshots, pushed, None, &json!({ "version": 1, "rev": rev }))
+                .unwrap();
+            read_raw(&account).unwrap().pending_push.contains(&Kind::Screenshots)
+        };
+        assert!(ack(3), "an older rev must not clear pendingPush");
+        assert!(!ack(5));
+        assert_eq!(read_raw(&account).unwrap().server_rev, Some(5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unsent_offline_choice_survives_server_sync_until_confirmed() {
         let (dir, env) = home();
         let account = Account::from_env(&env).unwrap();
@@ -1633,8 +2025,31 @@ mod tests {
         assert!(on(&account).contains(&Kind::Design), "non-pending server toggle still applies");
         assert!(read_raw(&account).unwrap().pending_push.contains(&Kind::Critiques));
 
+        // A reply that is not the service's confirmation (a proxy's `{}`, no version, or no rev)
+        // keeps the choice pending.
+        for reply in [
+            json!({}),
+            json!({ "rev": 2 }),
+            json!({ "version": 1 }),
+            json!({ "version": 1, "updatedAt": "2026-12-29T10:00:00Z" }),
+        ] {
+            mark_pushed(&account, &id(7, "user-1"), Kind::Critiques, pushed_rev, None, &reply).unwrap();
+            assert!(
+                read_raw(&account).unwrap().pending_push.contains(&Kind::Critiques),
+                "{reply} must not clear pendingPush"
+            );
+        }
+
         // Once the POST confirms (rev 2), pendingPush clears and a later Settings opt-out (rev 3) applies.
-        mark_pushed(&account, &id(7, "user-1"), Kind::Critiques, pushed_rev, None, &json!({ "rev": 2 })).unwrap();
+        mark_pushed(
+            &account,
+            &id(7, "user-1"),
+            Kind::Critiques,
+            pushed_rev,
+            None,
+            &json!({ "version": 1, "rev": 2 }),
+        )
+        .unwrap();
         assert!(read_raw(&account).unwrap().pending_push.is_empty());
         apply_server_sharing(
             &account,
