@@ -345,6 +345,9 @@ export const COPY = {
   walking: {
     line: (name) => `${name || 'Your persona'} is on the way`,
     first: (name) => `${name || 'Your persona'} is taking a first look.`,
+    stuck: (name) => `${name || 'Your persona'} looks stuck`,
+    /** On a step that was tried and did nothing. */
+    missed: 'Didn’t work',
   },
   /** `signedIn`: Continue at a sign-in pause. */
   controls: { resume: 'Continue', signedIn: 'I’ve signed in', handback: 'Hand back', stop: 'Stop' },
@@ -406,6 +409,7 @@ export const COPY = {
     through: (name) => `${name || 'Your persona'} got through.`,
     friction: (name) => `${name || 'Your persona'} got through, with friction.`,
     partway: (name) => `${name || 'Your persona'} got partway.`,
+    stuck: (name) => `${name || 'Your persona'} got stuck.`,
     outOfTime: (name) => `${name || 'Your persona'} ran out of time.`,
     stopped: (name) => `You stopped ${name || 'the journey'}.`,
     failed: 'The journey ended.',
@@ -425,6 +429,8 @@ export const COPY = {
       'sign-in': (name) => `${name ? `${name}’s` : 'The'} tab paused for your sign-in, so it stays open for you.`,
     },
     home: 'Done',
+    again: 'Try again',
+    write: 'Write to us',
     /** The list of what a persona ran into, shown in the panel where the account has no app page to open (the store reviewer). */
     issues: (name) => `What ${name || 'your persona'} ran into`,
     see: (name) => `See ${name ? `${name}’s` : 'the'} journey`,
@@ -454,6 +460,7 @@ export const COPY = {
       through: (name) => `${name} got through`,
       friction: (name, n) => (n ? `${name} got through, with ${issues(n)}` : `${name} got through, with friction`),
       partway: (name) => `${name} got partway`,
+      stuck: (name) => `${name} got stuck`,
       'out-of-time': (name) => `${name} ran out of time`,
       'said-no': (name) => `You said No, so ${name} got partway`,
       stopped: (name) => `${name}’s journey stopped`,
@@ -481,6 +488,7 @@ export const COPY = {
     unguarded: 'The journey couldn’t run its safety checks on this page, so it stopped. Try again.',
     unanswered: (site, name) => told('ended', 'unanswered', { persona: name }),
     'held-too-long': told('ended', 'held-too-long'),
+    'walk-paused': told('ended', 'walk-paused'),
   },
 
   badge: {

@@ -476,6 +476,11 @@ fn stop_of(e: SessionError, env: &HashMap<String, String>) -> Stop {
             return Stop::Because(code.clone(), why.clone());
         }
     }
+    // The codes and exits each had before, with what stopped them said instead.
+    if crate::codex::blocked(env, &e) {
+        let line = crate::codex::BLOCKED.to_string();
+        return if matches!(e, SessionError::Api(_)) { Stop::Said("unreachable", line) } else { Stop::SignIn(line) };
+    }
     match e {
         SessionError::NotSignedIn => Stop::SignIn(signed_out(env)),
         SessionError::Expired | SessionError::Api(ApiError::Status { status: 401, .. }) => {
@@ -767,6 +772,8 @@ struct Step {
     still: Option<String>,
     after_still: Option<String>,
     issue: Option<String>,
+    /// Tried, and nothing on the page came of it.
+    missed: bool,
     /// The person said No to this step, or to one before it.
     said_no: bool,
 }
@@ -839,6 +846,7 @@ impl Status {
                 still: s["still"].as_str().and_then(|u| own_page(issuer, u)),
                 after_still: s["afterStill"].as_str().and_then(|u| own_page(issuer, u)),
                 issue,
+                missed: s["missed"] == true,
                 said_no: s["refused"] == "no",
             });
         }
@@ -2719,6 +2727,7 @@ mod tests {
             ("through", "Mira got through"),
             ("friction", "Mira got through with friction"),
             ("partway", "Mira got partway"),
+            ("stuck", "Mira got stuck"),
             ("said-no", "you said No at step 2"),
             ("out-of-time", "Mira ran out of time"),
             ("stopped", "Mira's journey stopped after 2 steps"),
@@ -2729,7 +2738,7 @@ mod tests {
             assert!(line.contains(says), "{how}: {line}");
         }
         // An older service, or a value this CLI doesn't know: read from the state, as before.
-        for ending in [None, Some("stuck")] {
+        for ending in [None, Some("some-day")] {
             assert_eq!(headline("cancelled", ending), "Mira's journey was cancelled after 2 steps.");
         }
     }

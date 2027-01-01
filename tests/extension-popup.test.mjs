@@ -31,6 +31,7 @@ async function popup({ initial = state(), deferState = false, account, root = SO
     addEventListener(type, callback) { this.listeners[type] = callback; },
     setAttribute(name, value) { this.attributes[name] = String(value); },
     getAttribute(name) { return this.attributes[name] ?? null; },
+    removeAttribute(name) { delete this.attributes[name]; },
     focus() { if (h) h.document.activeElement = this; this.listeners.focus?.(); }, append(...kids) { this.children.push(...kids); }, replaceChildren(...kids) { this.children = kids; },
     ...props,
   });
@@ -363,6 +364,7 @@ async function sidePanel({ view, status = { ok: true, available: false }, signIn
     tagName: tag.toUpperCase(), children: [], attributes: {}, dataset: {}, listeners: {}, style: {}, textContent: '', className: '', hidden: false, disabled: false,
     setAttribute(name, value) { this.attributes[name] = String(value); if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = String(value); },
     getAttribute(name) { return this.attributes[name] ?? null; },
+    removeAttribute(name) { delete this.attributes[name]; },
     get classList() {
       const has = (name) => this.className.split(' ').includes(name);
       const toggle = (name, on = !has(name)) => { this.className = [...this.className.split(' ').filter((each) => each && each !== name), ...(on ? [name] : [])].join(' '); };
@@ -633,6 +635,34 @@ test('the side panel’s steps list keeps its rows as a step comes, and the curr
   const after = rows();
   assert.deepEqual([after.length, after.slice(1).every((row, i) => row === before[i]), after.filter((row) => row.className === 'now').map((row) => row.attributes['data-n'])],
     [before.length + 1, true, ['7']]);
+});
+
+// Catches a journey nothing works in looking like one going well: no mark on the tries, the same calm face, and an end
+// that gives no reason or no way on. A page that only has no more to scroll is no trouble.
+test('the side panel shows a persona who is stuck, as it happens and at the end', async () => {
+  const { reduce } = await import('../extension/walks/view.js');
+  const h = await sidePanel({ view: STUBS.stuck, status: signedIn });
+  const live = () => [h.app.querySelector('.walk-head').className.includes('is-stuck'), h.app.querySelectorAll('.missed').length];
+  assert.deepEqual(live(), [true, 3]);
+  await h.show(reduce(STUBS.stuck, { type: 'step', step: { n: 4, did: 'Clicked “Menu”' } }));
+  assert.deepEqual(live(), [false, 3], 'one that worked ends it');
+  const marked = [];
+  for (const step of [{ n: 4, did: 'Tried to click “Menu”', missed: true }, { n: 4, did: 'Clicked “Menu”' }]) {
+    await h.show(reduce(STUBS.stuck, { type: 'step', step }));
+    marked.push(h.app.querySelectorAll('[data-missed]').length);
+  }
+  assert.deepEqual(marked, [4, 3], 'a step told again keeps no mark it lost');
+  const scrolls = [1, 2].map((n) => ({ type: 'step', step: { n, did: 'Tried to scroll down', missed: true } }));
+  await h.show(scrolls.reduce(reduce, { ...STUBS.stuck, steps: [] }));
+  assert.deepEqual(live(), [false, 2]);
+
+  const { stuck, ...outcome } = STUBS['stuck-end'].outcome;
+  const said = () => [...h.app.querySelector('div.stuck').nodes()].map((node) => node.textContent).join(' ');
+  await h.show({ ...STUBS['stuck-end'], tab: 1 });
+  assert.ok(said().includes(stuck.why));
+  assert.equal(h.app.querySelector('div.stuck mark').textContent, 'Claude artifact');
+  await h.show({ ...STUBS['stuck-end'], tab: 1, outcome: { ...outcome, stuck: { why: stuck.why, fix: '' } } });
+  assert.ok(said().includes('Nothing on this page works.'), 'with nothing to do, why the persona left');
 });
 
 test('the side panel’s Sees tips give the figure for the picked persona’s age band, and name them only when the card gives an age', async () => {
@@ -1038,12 +1068,32 @@ test('the side panel says a walk held too long ended for that, with its results'
   assert.deepEqual(said(), ['end', 'held-too-long', COPY.failed['held-too-long'], '2'], 'settled: its count, in place');
 });
 
+// Catches a journey Chrome dropped ending as "got partway" with no reason, and no way to try again or write to us.
+test('the side panel says Chrome dropped a journey, with the same task again and the support form', async () => {
+  const { reduce } = await import('../extension/walks/view.js');
+  const { COPY } = await import('../extension/walks/panel/copy.js');
+  const replayUrl = 'https://impeccable.reviews/app/tidy/outings/o-1';
+  const dropped = { type: 'finish', outcome: { finished: false, issues: [] }, replayUrl, failed: 'walk-paused' };
+  assert.equal(reduce(STUBS.waiting, dropped).failure?.reason, 'walk-paused', 'before its tab opened');
+  const ended = [{ type: 'opened', name: 'Mira', tab: 7 }, dropped].reduce(reduce, STUBS.waiting);
+  const h = await sidePanel({ view: ended, status: signedIn, tab: 7, personas: [{ name: 'Mira', role: 'A buyer', slug: 'mira' }] });
+  assert.equal([...h.app.querySelector('div.stuck').nodes()].map((node) => node.textContent).join(''), COPY.failed['walk-paused'].replaceAll('\n', ''));
+  await h.press('write');
+  assert.equal(h.opened.at(-1)?.url, `${replayUrl}#support`);
+  await h.press('again');
+  assert.equal(h.app.querySelector('textarea')?.value, STUBS.waiting.workflow.goal);
+  // No page of its own to write from: the way home sits beside Try again.
+  const pageless = await sidePanel({ view: reduce(STUBS.waiting, { ...dropped, replayUrl: null }), status: { ...signedIn, noApp: true }, tab: 7 });
+  assert.deepEqual([...pageless.app.querySelector('div.pair').nodes()].map((node) => node.attributes?.['data-act']).filter(Boolean), ['again', 'home']);
+});
+
 // Catches (REN-2331): the delighted face on a walk whose persona didn't get through.
 for (const [label, outcome, mood, heading] of [['got through', { finished: true, issues: [] }, 'delighted', / got through\.$/], ['with friction', { finished: true, issues: [{ n: 1 }] }, 'confident', / got through, with friction\.$/], ['got partway', { finished: false, issues: [] }, 'confused', / got partway\.$/], ['ran out of time', { finished: false, issues: [], outOfTime: true }, 'confused', / ran out of time\.$/],
   // The server's ending wins over what the panel would work out; one it doesn't know is read as before.
   ['ran out of time, by the server', { finished: false, issues: [], ending: { outcome: 'out-of-time' } }, 'confused', / ran out of time\.$/],
   ['said No, by the server', { finished: true, issues: [], ending: { outcome: 'said-no' } }, 'confused', / got partway\.$/],
-  ['got through, by an ending it doesn\u2019t know', { finished: true, issues: [], ending: { outcome: 'stuck' } }, 'delighted', / got through\.$/]]) {
+  ['got stuck, by the server', { finished: false, issues: [], ending: { outcome: 'stuck' } }, 'frustrated', / got stuck\.$/],
+  ['got through, by an ending it doesn\u2019t know', { finished: true, issues: [], ending: { outcome: 'some-day' } }, 'delighted', / got through\.$/]]) {
   test(`the side panel's ending shows ${mood} when the persona ${label}`, async () => {
     const { reduce } = await import('../extension/walks/view.js');
     const ended = [{ type: 'opened', name: 'Mira', tab: 7 }, { type: 'finish', outcome }].reduce(reduce, STUBS.waiting);
